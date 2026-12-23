@@ -186,6 +186,48 @@ def _run_google_search(term: str, num_results: int = 20) -> list:
         results = search(term)
     return list(itertools.islice(results, num_results))
 
+
+def _open_unique_file(
+    base_name: str,
+    timestamp: str,
+    ext: str,
+    *,
+    encoding: str = "utf-8",
+    newline: Optional[str] = None,
+):
+    """Atomically open a unique timestamped file, appending _1, _2, ... on collision."""
+    clean_ext = ext.lstrip(".")
+    suffix = 0
+    while True:
+        candidate = (
+            f"{base_name}_{timestamp}.{clean_ext}"
+            if suffix == 0
+            else f"{base_name}_{timestamp}_{suffix}.{clean_ext}"
+        )
+        try:
+            file_obj = open(candidate, "x", encoding=encoding, newline=newline)
+            return candidate, file_obj
+        except FileExistsError:
+            suffix += 1
+
+
+def _make_unique_dir(base_name: str, timestamp: str) -> str:
+    """Atomically create a unique timestamped directory, appending _1, _2, ... on collision."""
+    suffix = 0
+    while True:
+        candidate = (
+            f"{base_name}_{timestamp}"
+            if suffix == 0
+            else f"{base_name}_{timestamp}_{suffix}"
+        )
+        try:
+            os.makedirs(candidate, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            if not os.path.lexists(candidate):
+                raise
+            suffix += 1
+
 BANNER1 = '''
 ░██╗░░░░░░░██╗███████╗██████╗░███╗░░░███╗██╗███╗░░██╗███████╗██████╗░
 ░██║░░██╗░░██║██╔════╝██╔══██╗████╗░████║██║████╗░██║██╔════╝██╔══██╗
@@ -292,12 +334,14 @@ def export_content(content: List[str], export_format: str, output_name: Optional
     try:
         if export_format == 'json':
             filename = f"{name}_{timestamp}.json"
-            with open(filename, "w", encoding="utf-8") as f:
+            filename, file_obj = _open_unique_file(name, timestamp, "json")
+            with file_obj as f:
                 json.dump({"data": content, "timestamp": timestamp, "count": len(content)}, f, indent=2)
             print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
         elif export_format == 'csv':
             filename = f"{name}_{timestamp}.csv"
-            with open(filename, "w", encoding="utf-8", newline='') as f:
+            filename, file_obj = _open_unique_file(name, timestamp, "csv", newline='')
+            with file_obj as f:
                 writer = csv.writer(f)
                 writer.writerow(["Index", "Content", "Length"])
                 for idx, row in enumerate(content, 1):
@@ -305,13 +349,15 @@ def export_content(content: List[str], export_format: str, output_name: Optional
             print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
         elif export_format == 'txt':
             filename = f"{name}_{timestamp}.txt"
-            with open(filename, "w", encoding="utf-8") as f:
+            filename, file_obj = _open_unique_file(name, timestamp, "txt")
+            with file_obj as f:
                 f.write(f"WebMiner Export - {timestamp}\n")
                 f.write(f"{'='*60}\n\n")
                 f.write("\n\n".join([f"[{i}] {item}" for i, item in enumerate(content, 1)]))
             print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
     except OSError as e:
-        print(Fore.RED + f"[!] Failed to save content to {filename}: {e}" + Style.RESET_ALL)
+        failed_path = getattr(e, "filename", None) or filename
+        print(Fore.RED + f"[!] Failed to save content to {failed_path}: {e}" + Style.RESET_ALL)
         return None
     return filename
 
@@ -330,22 +376,24 @@ def export_summary(url: str, title: str, description: str, keywords: str, counts
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{name}_summary_{timestamp}.json"
     try:
-        with open(filename, "w", encoding="utf-8") as f:
+        filename, file_obj = _open_unique_file(f"{name}_summary", timestamp, "json")
+        with file_obj as f:
             json.dump(summary, f, indent=2)
         print(Fore.BLUE + f"[+] Summary saved to {filename}" + Style.RESET_ALL)
         return filename
     except OSError as e:
-        print(Fore.RED + f"[!] Failed to save summary to {filename}: {e}" + Style.RESET_ALL)
+        failed_path = getattr(e, "filename", None) or filename
+        print(Fore.RED + f"[!] Failed to save summary to {failed_path}: {e}" + Style.RESET_ALL)
         return None
 
-def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES):
+def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> Optional[str]:
     """Download all images from a webpage using streaming and safe filenames."""
     if not images:
         print(Fore.YELLOW + "[!] No images found to download." + Style.RESET_ALL)
-        return
+        return None
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    img_dir = f"images_{timestamp}"
+    img_dir: Optional[str] = None
 
     successful = 0
     seen_names = set()
@@ -363,6 +411,7 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES):
         resp = None
         file_obj = None
         created_path = None
+        filename = None
         try:
             resp = requests.get(img_url, headers=DEFAULT_HEADERS, timeout=10, stream=True)
             resp.raise_for_status()
@@ -385,17 +434,6 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES):
                     continue
 
             stem, ext = _sanitize_image_filename(parsed_img.path, idx)
-            filename = f"{stem}{ext}"
-            counter = 1
-            while filename in seen_names or os.path.exists(os.path.join(img_dir, filename)):
-                filename = f"{stem}_{counter}{ext}"
-                counter += 1
-            filepath = os.path.join(img_dir, filename)
-
-            img_dir_real = os.path.realpath(img_dir)
-            filepath_real = os.path.realpath(filepath)
-            if os.path.commonpath([img_dir_real, filepath_real]) != img_dir_real:
-                continue
 
             total = 0
             for chunk in resp.iter_content(chunk_size=8192):
@@ -405,9 +443,28 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES):
                 if total > max_bytes:
                     raise ValueError(f"exceeds max size of {max_bytes} bytes")
                 if file_obj is None:
-                    os.makedirs(img_dir, exist_ok=True)
-                    file_obj = open(filepath, 'wb')
-                    created_path = filepath
+                    if img_dir is None:
+                        img_dir = _make_unique_dir("images", timestamp)
+                    img_dir_real = os.path.realpath(img_dir)
+                    counter = 0
+                    while True:
+                        candidate_name = f"{stem}{ext}" if counter == 0 else f"{stem}_{counter}{ext}"
+                        if candidate_name in seen_names:
+                            counter += 1
+                            continue
+                        filepath = os.path.join(img_dir, candidate_name)
+                        filepath_real = os.path.realpath(filepath)
+                        if os.path.commonpath([img_dir_real, filepath_real]) != img_dir_real:
+                            break
+                        try:
+                            file_obj = open(filepath, 'xb')
+                            created_path = filepath
+                            filename = candidate_name
+                            break
+                        except FileExistsError:
+                            counter += 1
+                    if file_obj is None:
+                        break
                 file_obj.write(chunk)
 
             if file_obj is not None:
@@ -435,8 +492,14 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES):
 
     if successful > 0:
         print(Fore.GREEN + f"[+] Downloaded {successful}/{len(images)} images to {img_dir}/" + Style.RESET_ALL)
-    else:
-        print(Fore.YELLOW + f"[!] Downloaded 0/{len(images)} images." + Style.RESET_ALL)
+        return img_dir
+    if img_dir is not None:
+        try:
+            os.rmdir(img_dir)
+        except OSError:
+            pass
+    print(Fore.YELLOW + f"[!] Downloaded 0/{len(images)} images." + Style.RESET_ALL)
+    return None
 
 def scrape_url(url, **kwargs):
     """Main web scraping function"""
@@ -634,14 +697,16 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
             base_name = output or "search_results"
             filename = f"{base_name}_{timestamp}.txt"
             try:
-                with open(filename, "w", encoding="utf-8") as f:
+                filename, file_obj = _open_unique_file(base_name, timestamp, "txt")
+                with file_obj as f:
                     f.write(f"Google Search: {term}\n")
                     f.write(f"Timestamp: {timestamp}\n")
                     f.write(f"{'='*60}\n\n")
                     f.write("\n".join([f"{i}. {r}" for i, r in enumerate(results, 1)]))
                 print(Fore.BLUE + f"[+] Results saved to {filename}" + Style.RESET_ALL)
             except OSError as e:
-                print(Fore.RED + f"[!] Failed to save results to {filename}: {e}" + Style.RESET_ALL)
+                failed_path = getattr(e, "filename", None) or filename
+                print(Fore.RED + f"[!] Failed to save results to {failed_path}: {e}" + Style.RESET_ALL)
         
     except Exception as e:
         print(Fore.RED + f"[!] Error during search: {e}" + Style.RESET_ALL)
