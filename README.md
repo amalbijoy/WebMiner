@@ -4,13 +4,13 @@
 
 ## Features
 
-- Scrape a URL and extract page title, metadata, paragraphs, headings, links, and image sources
+- Scrape a URL and extract page title, metadata (case-insensitive, with `og:description` fallback), paragraphs, headings, resolved/deduplicated HTTP links, and image sources
 - Filter extracted content by keyword
 - Export content as JSON, CSV, or TXT
-- Download images found on a page
+- Download images found on a page using streaming, sanitized filenames, and a 10 MiB per-image limit
 - Optional Google-search integration through `googlesearch-python`
-- Interactive and command-line modes
-- Retry handling for HTTP requests
+- Interactive and command-line modes (including `--log` with ANSI escape stripping)
+- Retry handling with backoff for transient HTTP errors (`408`, `429`, `5xx`, and network failures)
 - Timestamped exports and in-memory command history
 
 ## Installation
@@ -20,6 +20,8 @@ Python 3.8+ is recommended.
 ```bash
 python -m pip install requests beautifulsoup4 colorama tqdm googlesearch-python
 ```
+
+`requests` is required. `beautifulsoup4`, `colorama`, `tqdm`, and `googlesearch-python` are optional at import time (`beautifulsoup4` is required to scrape HTML pages, and `googlesearch-python` is required for search).
 
 ## Usage
 
@@ -54,6 +56,12 @@ python WebMiner.py --search "python tutorials"
 python WebMiner.py --search "python tutorials" --headless --output results
 ```
 
+Write plain-text terminal logs (ANSI color codes stripped):
+
+```bash
+python WebMiner.py --url https://example.com --headless --log run.log
+```
+
 ## Responsible use
 
 Only scrape websites and resources you are permitted to access. Respect applicable terms, robots policies, rate limits, copyright, privacy requirements, and other restrictions.
@@ -64,14 +72,14 @@ This is a learning utility, not a guarantee that a particular website permits au
 
 - Static HTML is parsed; JavaScript-rendered content is not executed.
 - URL checking is format-oriented and does not establish that a target is safe or permitted to access.
-- Image downloads use remote responses directly and should be treated cautiously, especially for untrusted targets.
+- Image downloads enforce HTTP status checks, safe `Content-Type` filtering, filename sanitization, and a 10 MiB per-image cap, but still fetch remote responses directly and should be treated cautiously for untrusted targets.
 - Search behavior depends on the optional third-party search package and service availability.
 - There is no persistent database or distributed crawling system.
 - The image downloader resolves relative paths against the page URL and numbers duplicate filenames.
 
 ## Testing
 
-The tests cover URL validation, full exports, image naming and headless search using simulated HTTP responses.
+The tests cover URL validation, retry backoff and 4xx handling, link resolution/deduplication, metadata extraction, full exports, image streaming/sanitization/size caps, search signature handling, history consistency, `--log` ANSI stripping and stream restoration, export `OSError` handling, and interactive EOF/Ctrl+C handling using simulated HTTP responses.
 
 ```bash
 python -m unittest discover -s tests
