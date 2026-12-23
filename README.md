@@ -11,7 +11,7 @@
 - Optional Google-search integration through `googlesearch-python`
 - Interactive and command-line modes (including `--log` with ANSI escape stripping)
 - Retry handling with backoff for transient HTTP errors (`408`, `429`, `5xx`, and network failures)
-- Timestamped exports and in-memory command history
+- Collision-safe timestamped exports and image directories (incrementing numeric suffixes on same-second collisions) and in-memory command history
 
 ## Installation
 
@@ -75,11 +75,11 @@ This is a learning utility, not a guarantee that a particular website permits au
 - Image downloads enforce HTTP status checks, safe `Content-Type` filtering, filename sanitization, and a 10 MiB per-image cap, but still fetch remote responses directly and should be treated cautiously for untrusted targets.
 - Search behavior depends on the optional third-party search package and service availability.
 - There is no persistent database or distributed crawling system.
-- The image downloader resolves relative paths against the page URL and numbers duplicate filenames.
+- The image downloader resolves relative paths against the page URL, numbers duplicate filenames, and allocates unique timestamped directories on same-second collisions.
 
 ## Testing
 
-The tests cover URL validation, retry backoff and 4xx handling, link resolution/deduplication, metadata extraction, full exports, image streaming/sanitization/size caps, search signature handling, history consistency, `--log` ANSI stripping and stream restoration, export `OSError` handling, and interactive EOF/Ctrl+C handling using simulated HTTP responses.
+The tests cover URL validation, retry backoff and 4xx handling, link resolution/deduplication, metadata extraction, full exports, same-second collision-safe export filenames and image directories, image streaming/sanitization/size caps, search signature handling, history consistency, `--log` ANSI stripping and stream restoration, export `OSError` handling, and interactive EOF/Ctrl+C handling using simulated HTTP responses.
 
 ```bash
 python -m unittest discover -s tests

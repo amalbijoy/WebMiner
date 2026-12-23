@@ -1,14 +1,23 @@
+import csv
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import WebMiner as miner
+
+
+class _FrozenDatetime:
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2026, 5, 1, 12, 30, 45, tzinfo=tz)
 
 
 def _make_stream_response(chunks, headers=None, status_error=None):
@@ -238,3 +247,105 @@ class ExportTests(unittest.TestCase):
         with patch.object(miner, "scrape_url", side_effect=KeyboardInterrupt), \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(miner.main(["--url", "https://example.com/", "--headless"]), 130)
+
+    def test_same_second_export_content_does_not_overwrite(self):
+        ts = "20260501_123045"
+        with patch.object(miner, "datetime", _FrozenDatetime), redirect_stdout(io.StringIO()):
+            json1 = miner.export_content(["first-json"], "json", "report")
+            json2 = miner.export_content(["second-json"], "json", "report")
+            json3 = miner.export_content(["third-json"], "json", "report")
+            csv1 = miner.export_content(["first-csv"], "csv", "report")
+            csv2 = miner.export_content(["second-csv"], "csv", "report")
+            txt1 = miner.export_content(["first-txt"], "txt", "report")
+            txt2 = miner.export_content(["second-txt"], "txt", "report")
+
+        self.assertEqual(json1, f"report_{ts}.json")
+        self.assertEqual(json2, f"report_{ts}_1.json")
+        self.assertEqual(json3, f"report_{ts}_2.json")
+        self.assertEqual(json.loads(Path(json1).read_text(encoding="utf-8"))["data"], ["first-json"])
+        self.assertEqual(json.loads(Path(json2).read_text(encoding="utf-8"))["data"], ["second-json"])
+        self.assertEqual(json.loads(Path(json3).read_text(encoding="utf-8"))["data"], ["third-json"])
+
+        self.assertEqual(csv1, f"report_{ts}.csv")
+        self.assertEqual(csv2, f"report_{ts}_1.csv")
+        with open(csv1, encoding="utf-8", newline="") as f:
+            rows1 = list(csv.reader(f))
+        with open(csv2, encoding="utf-8", newline="") as f:
+            rows2 = list(csv.reader(f))
+        self.assertEqual(rows1[1][1], "first-csv")
+        self.assertEqual(rows2[1][1], "second-csv")
+
+        self.assertEqual(txt1, f"report_{ts}.txt")
+        self.assertEqual(txt2, f"report_{ts}_1.txt")
+        self.assertIn("[1] first-txt", Path(txt1).read_text(encoding="utf-8"))
+        self.assertIn("[1] second-txt", Path(txt2).read_text(encoding="utf-8"))
+
+    def test_same_second_export_summary_does_not_overwrite(self):
+        ts = "20260501_123045"
+        with patch.object(miner, "datetime", _FrozenDatetime), redirect_stdout(io.StringIO()):
+            path1 = miner.export_summary(
+                "https://example.com/one", "Title One", "Desc 1", "k1", {"paragraphs": 1}, "site"
+            )
+            path2 = miner.export_summary(
+                "https://example.com/two", "Title Two", "Desc 2", "k2", {"paragraphs": 2}, "site"
+            )
+
+        self.assertEqual(path1, f"site_summary_{ts}.json")
+        self.assertEqual(path2, f"site_summary_{ts}_1.json")
+        data1 = json.loads(Path(path1).read_text(encoding="utf-8"))
+        data2 = json.loads(Path(path2).read_text(encoding="utf-8"))
+        self.assertEqual(data1["title"], "Title One")
+        self.assertEqual(data1["url"], "https://example.com/one")
+        self.assertEqual(data2["title"], "Title Two")
+        self.assertEqual(data2["url"], "https://example.com/two")
+
+    def test_same_second_search_term_does_not_overwrite(self):
+        ts = "20260501_123045"
+        with patch.object(miner, "datetime", _FrozenDatetime), \
+                patch.object(miner, "GOOGLESEARCH_AVAILABLE", True), \
+                patch.object(
+                    miner,
+                    "search",
+                    side_effect=[["https://first.example/"], ["https://second.example/"]],
+                ), \
+                redirect_stdout(io.StringIO()):
+            miner.search_term("first query", headless=True, output="results")
+            miner.search_term("second query", headless=True, output="results")
+
+        file1 = Path(f"results_{ts}.txt")
+        file2 = Path(f"results_{ts}_1.txt")
+        self.assertTrue(file1.exists())
+        self.assertTrue(file2.exists())
+        text1 = file1.read_text(encoding="utf-8")
+        text2 = file2.read_text(encoding="utf-8")
+        self.assertIn("Google Search: first query", text1)
+        self.assertIn("https://first.example/", text1)
+        self.assertIn("Google Search: second query", text2)
+        self.assertIn("https://second.example/", text2)
+
+    def test_same_second_download_images_does_not_overwrite(self):
+        ts = "20260501_123045"
+        resp1 = _make_stream_response([b"first-img"], headers={"Content-Type": "image/jpeg"})
+        resp2 = _make_stream_response([b"second-img"], headers={"Content-Type": "image/jpeg"})
+        resp_oversize = _make_stream_response(
+            [b"1234", b"567890"], headers={"Content-Type": "image/jpeg"}
+        )
+
+        with patch.object(miner, "datetime", _FrozenDatetime), \
+                patch.object(miner.requests, "get", side_effect=[resp1, resp2, resp_oversize]), \
+                redirect_stdout(io.StringIO()):
+            dir1 = miner.download_images([{"src": "photo.jpg"}], "https://example.com/")
+            dir2 = miner.download_images([{"src": "photo.jpg"}], "https://example.com/")
+            dir3 = miner.download_images([{"src": "photo.jpg"}], "https://example.com/", max_bytes=5)
+
+        self.assertEqual(dir1, f"images_{ts}")
+        self.assertEqual(dir2, f"images_{ts}_1")
+        self.assertIsNone(dir3)
+        self.assertEqual((Path(dir1) / "photo.jpg").read_bytes(), b"first-img")
+        self.assertEqual((Path(dir2) / "photo.jpg").read_bytes(), b"second-img")
+        self.assertFalse(Path(f"images_{ts}_2").exists())
+
+    def test_make_unique_dir_does_not_loop_when_parent_is_file(self):
+        Path("blocker").write_text("not a dir", encoding="utf-8")
+        with self.assertRaises(OSError):
+            miner._make_unique_dir(os.path.join("blocker", "images"), "20260501_123045")
