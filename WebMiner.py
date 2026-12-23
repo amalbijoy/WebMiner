@@ -1,53 +1,190 @@
 #!/usr/bin/env python3
 # WebMiner v1.0 - Enhanced Web Scraper/Searcher
-# FINAL FIXED VERSION - Colorama init order fixed
 
 import os
+import re
 import sys
 import time
 import json
 import csv
-import atexit
+import inspect
+import itertools
 import argparse
 import requests
-from bs4 import BeautifulSoup
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, unquote
 from datetime import datetime, timezone
 from typing import Optional, List, Dict
 
-# Initialize colorama FIRST before any colored output
-from colorama import Fore, Style, init
-init(autoreset=True)
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None
+
+try:
+    from colorama import Fore, Style, init as _colorama_init
+except ImportError:
+    class _PlainColors:
+        def __getattr__(self, _name: str) -> str:
+            return ""
+
+    Fore = _PlainColors()
+    Style = _PlainColors()
+    _colorama_init = None
 
 try:
     from tqdm import tqdm
 except ImportError:
     # Fallback if tqdm not available
-    def tqdm(iterable, desc="Progress"):
+    def tqdm(iterable, *args, **kwargs):
         return iterable
 
-# Try multiple import methods for googlesearch
+# Lazily loaded on first search so importing WebMiner has no side effects or prints
 search = None
-GOOGLESEARCH_AVAILABLE = False
+GOOGLESEARCH_AVAILABLE: Optional[bool] = None
 
-try:
-    # Method 1: Standard import
-    from googlesearch import search
-    GOOGLESEARCH_AVAILABLE = True
-    print(Fore.GREEN + "[✓] Google search module loaded successfully" + Style.RESET_ALL)
-except ImportError:
+DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+}
+RETRYABLE_STATUS_CODES = {408, 429}
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB per image
+MAX_IMAGE_STEM_LENGTH = 80
+SAFE_IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp",
+    ".bmp", ".svg", ".ico", ".tiff", ".tif", ".avif",
+}
+WINDOWS_RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+class _AnsiStrippingWriter:
+    """File wrapper that strips ANSI escape sequences on write."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data: str) -> int:
+        self._stream.write(ANSI_ESCAPE_RE.sub("", data))
+        return len(data)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def _ensure_googlesearch() -> bool:
+    """Lazily import googlesearch unless availability was explicitly set."""
+    global search, GOOGLESEARCH_AVAILABLE
+    if GOOGLESEARCH_AVAILABLE is not None:
+        return bool(GOOGLESEARCH_AVAILABLE and callable(search))
     try:
-        # Method 2: Import module then get function
-        import googlesearch
-        if hasattr(googlesearch, 'search'):
-            search = googlesearch.search
+        from googlesearch import search as gs_search
+        if callable(gs_search):
+            search = gs_search
             GOOGLESEARCH_AVAILABLE = True
-            print(Fore.GREEN + "[✓] Google search module loaded (method 2)" + Style.RESET_ALL)
+            return True
     except ImportError:
-        pass
+        try:
+            import googlesearch
+            gs_search = getattr(googlesearch, 'search', None)
+            if callable(gs_search):
+                search = gs_search
+                GOOGLESEARCH_AVAILABLE = True
+                return True
+        except ImportError:
+            pass
+    GOOGLESEARCH_AVAILABLE = False
+    return False
 
-if not GOOGLESEARCH_AVAILABLE:
-    print(Fore.YELLOW + "[!] Google search unavailable. Install: pip install googlesearch-python" + Style.RESET_ALL)
+
+def _safe_input(prompt: str) -> Optional[str]:
+    """Read user input, returning None on EOF or Ctrl+C."""
+    try:
+        return input(prompt)
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return None
+
+
+def _get_header_ci(headers, name: str) -> Optional[str]:
+    """Case-insensitive header lookup compatible with dicts and requests headers."""
+    if not headers:
+        return None
+    val = headers.get(name)
+    if val is None:
+        val = headers.get(name.lower())
+    if val is None and isinstance(headers, dict):
+        target = name.lower()
+        for key, candidate in headers.items():
+            if isinstance(key, str) and key.lower() == target:
+                val = candidate
+                break
+    return val if isinstance(val, str) else None
+
+
+def _sanitize_image_filename(path: str, idx: int) -> tuple:
+    """Return a safe (stem, ext) pair stripped of traversal and unsafe characters."""
+    unquoted = unquote(path or "")
+    normalized = unquoted.replace("\\", "/").rstrip("/")
+    raw_name = normalized.split("/")[-1] if normalized else ""
+    stem, ext = os.path.splitext(raw_name)
+
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)
+    stem = re.sub(r"_+", "_", stem).strip("._-")
+    if not stem:
+        stem = f"image_{idx}"
+    if stem.split(".", 1)[0].upper() in WINDOWS_RESERVED_NAMES:
+        stem = f"img_{stem}"
+    if len(stem) > MAX_IMAGE_STEM_LENGTH:
+        stem = stem[:MAX_IMAGE_STEM_LENGTH].rstrip("._-") or f"image_{idx}"
+
+    ext = ext.lower()
+    if ext not in SAFE_IMAGE_EXTENSIONS:
+        ext = ".jpg"
+    return stem, ext
+
+
+def _get_meta_content(soup, attr_name: str, target_value: str) -> str:
+    """Return stripped content of the first matching meta tag (case-insensitive)."""
+    target = target_value.lower()
+    for tag in soup.find_all("meta"):
+        val = tag.get(attr_name)
+        if isinstance(val, str) and val.strip().lower() == target:
+            content = tag.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return ""
+
+
+def _run_google_search(term: str, num_results: int = 20) -> list:
+    """Invoke search() across incompatible googlesearch package signatures."""
+    try:
+        params = inspect.signature(search).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "num_results" in params:
+        results = search(term, num_results=num_results)
+    elif "num" in params or "stop" in params:
+        kwargs = {}
+        if "num" in params:
+            kwargs["num"] = num_results
+        if "stop" in params:
+            kwargs["stop"] = num_results
+        results = search(term, **kwargs)
+    elif has_var_kw:
+        results = search(term, num_results=num_results)
+    else:
+        results = search(term)
+    return list(itertools.islice(results, num_results))
 
 BANNER1 = '''
 ░██╗░░░░░░░██╗███████╗██████╗░███╗░░░███╗██╗███╗░░██╗███████╗██████╗░
@@ -73,24 +210,68 @@ def banner():
     print(Fore.CYAN + BANNER1 + Style.RESET_ALL)
     print(Fore.MAGENTA + BANNER2 + Style.RESET_ALL)
 
-def is_valid_url(url):
-    """Validate URL format"""
-    parsed = urlparse(url)
-    return all([parsed.scheme, parsed.netloc])
+def is_valid_url(url) -> bool:
+    """Validate URL format (strict http/https with valid host and port)."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if "\\" in parsed.netloc:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
 def retry_request(url, retries=3, delay=2):
-    """Make HTTP request with retry logic"""
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    """Make HTTP request with retry logic and backoff for transient errors."""
+    last_error: Optional[Exception] = None
     for attempt in range(retries):
+        response = None
         try:
-            response = requests.get(url, headers=headers, timeout=10)
+            response = requests.get(url, headers=DEFAULT_HEADERS, timeout=10)
             response.raise_for_status()
             return response
-        except requests.RequestException as e:
+        except requests.HTTPError as e:
+            err_resp = getattr(e, "response", None)
+            status = getattr(err_resp, "status_code", None)
+            if status is None and response is not None:
+                status = getattr(response, "status_code", None)
+            if response is not None and hasattr(response, "close"):
+                response.close()
+            if (
+                isinstance(status, int)
+                and not isinstance(status, bool)
+                and status not in RETRYABLE_STATUS_CODES
+                and not (500 <= status < 600)
+            ):
+                print(Fore.RED + f"[!] Request failed with HTTP {status}: {e}" + Style.RESET_ALL)
+                raise
+            last_error = e
             print(Fore.RED + f"[!] Attempt {attempt+1} failed: {str(e)}" + Style.RESET_ALL)
-            if attempt < retries - 1:
-                print(Fore.YELLOW + f"[*] Retrying in {delay} seconds..." + Style.RESET_ALL)
-                time.sleep(delay)
+        except (
+            requests.exceptions.InvalidURL,
+            requests.exceptions.MissingSchema,
+            requests.exceptions.InvalidSchema,
+        ):
+            if response is not None and hasattr(response, "close"):
+                response.close()
+            raise
+        except requests.RequestException as e:
+            if response is not None and hasattr(response, "close"):
+                response.close()
+            last_error = e
+            print(Fore.RED + f"[!] Attempt {attempt+1} failed: {str(e)}" + Style.RESET_ALL)
+        if attempt < retries - 1:
+            wait = delay * (2 ** attempt)
+            print(Fore.YELLOW + f"[*] Retrying in {wait} seconds..." + Style.RESET_ALL)
+            time.sleep(wait)
+    if last_error is not None:
+        raise requests.RequestException(f"Max retries exceeded: {last_error}") from last_error
     raise requests.RequestException("Max retries exceeded")
 
 def print_filtered_matches(content, keyword):
@@ -102,33 +283,39 @@ def print_filtered_matches(content, keyword):
     for i, match in enumerate(matches, 1):
         print(f"{i}. {match[:200]}...")
 
-def export_content(content: List[str], export_format: str, output_name: Optional[str]):
+def export_content(content: List[str], export_format: str, output_name: Optional[str]) -> Optional[str]:
     """Export scraped content to file"""
     name = output_name or "mined_content"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    
-    if export_format == 'json':
-        filename = f"{name}_{timestamp}.json"
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump({"data": content, "timestamp": timestamp, "count": len(content)}, f, indent=2)
-        print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
-    elif export_format == 'csv':
-        filename = f"{name}_{timestamp}.csv"
-        with open(filename, "w", encoding="utf-8", newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow(["Index", "Content", "Length"])
-            for idx, row in enumerate(content, 1):
-                writer.writerow([idx, row, len(row)])
-        print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
-    elif export_format == 'txt':
-        filename = f"{name}_{timestamp}.txt"
-        with open(filename, "w", encoding="utf-8") as f:
-            f.write(f"WebMiner Export - {timestamp}\n")
-            f.write(f"{'='*60}\n\n")
-            f.write("\n\n".join([f"[{i}] {item}" for i, item in enumerate(content, 1)]))
-        print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
+    filename: Optional[str] = None
 
-def export_summary(url: str, title: str, description: str, keywords: str, counts: Dict[str, int], output_name: Optional[str]):
+    try:
+        if export_format == 'json':
+            filename = f"{name}_{timestamp}.json"
+            with open(filename, "w", encoding="utf-8") as f:
+                json.dump({"data": content, "timestamp": timestamp, "count": len(content)}, f, indent=2)
+            print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
+        elif export_format == 'csv':
+            filename = f"{name}_{timestamp}.csv"
+            with open(filename, "w", encoding="utf-8", newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(["Index", "Content", "Length"])
+                for idx, row in enumerate(content, 1):
+                    writer.writerow([idx, row, len(row)])
+            print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
+        elif export_format == 'txt':
+            filename = f"{name}_{timestamp}.txt"
+            with open(filename, "w", encoding="utf-8") as f:
+                f.write(f"WebMiner Export - {timestamp}\n")
+                f.write(f"{'='*60}\n\n")
+                f.write("\n\n".join([f"[{i}] {item}" for i, item in enumerate(content, 1)]))
+            print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
+    except OSError as e:
+        print(Fore.RED + f"[!] Failed to save content to {filename}: {e}" + Style.RESET_ALL)
+        return None
+    return filename
+
+def export_summary(url: str, title: str, description: str, keywords: str, counts: Dict[str, int], output_name: Optional[str]) -> Optional[str]:
     """Export page summary as JSON"""
     summary = {
         "url": url,
@@ -142,53 +329,114 @@ def export_summary(url: str, title: str, description: str, keywords: str, counts
     name = output_name or "mined_content"
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{name}_summary_{timestamp}.json"
-    with open(filename, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-    print(Fore.BLUE + f"[+] Summary saved to {filename}" + Style.RESET_ALL)
+    try:
+        with open(filename, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        print(Fore.BLUE + f"[+] Summary saved to {filename}" + Style.RESET_ALL)
+        return filename
+    except OSError as e:
+        print(Fore.RED + f"[!] Failed to save summary to {filename}: {e}" + Style.RESET_ALL)
+        return None
 
-def download_images(images, base_url: str):
-    """Download all images from a webpage"""
+def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES):
+    """Download all images from a webpage using streaming and safe filenames."""
     if not images:
         print(Fore.YELLOW + "[!] No images found to download." + Style.RESET_ALL)
         return
-    
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     img_dir = f"images_{timestamp}"
-    os.makedirs(img_dir, exist_ok=True)
-    
+
     successful = 0
     seen_names = set()
     for idx, img in enumerate(tqdm(images, desc="Downloading images"), 1):
-        src = (img.get('src') or '').strip()
+        raw_src = img.get('src')
+        src = raw_src.strip() if isinstance(raw_src, str) else ''
         if not src or src.lower().startswith('data:'):
             continue
-        
+
         img_url = urljoin(base_url, src)
-        parsed_img = urlparse(img_url)
-        if parsed_img.scheme not in ('http', 'https'):
+        if not is_valid_url(img_url):
             continue
-        
+        parsed_img = urlparse(img_url)
+
+        resp = None
+        file_obj = None
+        created_path = None
         try:
-            resp = requests.get(img_url, timeout=10)
+            resp = requests.get(img_url, headers=DEFAULT_HEADERS, timeout=10, stream=True)
             resp.raise_for_status()
-            raw_name = os.path.basename(parsed_img.path) or f"image_{idx}.jpg"
-            stem, ext = os.path.splitext(raw_name)
-            if not ext:
-                ext = ".jpg"
+
+            headers = getattr(resp, "headers", None)
+            content_type = _get_header_ci(headers, "Content-Type")
+            if content_type and content_type.strip():
+                media_type = content_type.split(";", 1)[0].strip().lower()
+                if not media_type.startswith("image/") and media_type != "application/octet-stream":
+                    continue
+
+            content_length_raw = _get_header_ci(headers, "Content-Length")
+            if content_length_raw is not None:
+                try:
+                    content_length = int(content_length_raw)
+                except ValueError:
+                    content_length = -1
+                if content_length > max_bytes:
+                    print(Fore.YELLOW + f"[!] Skipped image {img_url}: exceeds max size of {max_bytes} bytes" + Style.RESET_ALL)
+                    continue
+
+            stem, ext = _sanitize_image_filename(parsed_img.path, idx)
             filename = f"{stem}{ext}"
             counter = 1
             while filename in seen_names or os.path.exists(os.path.join(img_dir, filename)):
                 filename = f"{stem}_{counter}{ext}"
                 counter += 1
-            seen_names.add(filename)
             filepath = os.path.join(img_dir, filename)
-            with open(filepath, 'wb') as f:
-                f.write(resp.content)
-            successful += 1
-        except Exception:
+
+            img_dir_real = os.path.realpath(img_dir)
+            filepath_real = os.path.realpath(filepath)
+            if os.path.commonpath([img_dir_real, filepath_real]) != img_dir_real:
+                continue
+
+            total = 0
+            for chunk in resp.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"exceeds max size of {max_bytes} bytes")
+                if file_obj is None:
+                    os.makedirs(img_dir, exist_ok=True)
+                    file_obj = open(filepath, 'wb')
+                    created_path = filepath
+                file_obj.write(chunk)
+
+            if file_obj is not None:
+                file_obj.close()
+                file_obj = None
+                seen_names.add(filename)
+                successful += 1
+        except (requests.RequestException, OSError, ValueError) as e:
+            if file_obj is not None:
+                file_obj.close()
+                file_obj = None
+            if created_path and os.path.exists(created_path):
+                try:
+                    os.remove(created_path)
+                except OSError:
+                    pass
+            if isinstance(e, ValueError):
+                print(Fore.YELLOW + f"[!] Skipped image {img_url}: {e}" + Style.RESET_ALL)
             continue
-    
-    print(Fore.GREEN + f"[+] Downloaded {successful}/{len(images)} images to {img_dir}/" + Style.RESET_ALL)
+        finally:
+            if file_obj is not None:
+                file_obj.close()
+            if resp is not None and hasattr(resp, "close"):
+                resp.close()
+
+    if successful > 0:
+        print(Fore.GREEN + f"[+] Downloaded {successful}/{len(images)} images to {img_dir}/" + Style.RESET_ALL)
+    else:
+        print(Fore.YELLOW + f"[!] Downloaded 0/{len(images)} images." + Style.RESET_ALL)
 
 def scrape_url(url, **kwargs):
     """Main web scraping function"""
@@ -197,7 +445,11 @@ def scrape_url(url, **kwargs):
     if not is_valid_url(url):
         print(Fore.RED + "[!] Invalid URL format. Use format: https://example.com" + Style.RESET_ALL)
         return
-    
+
+    if BeautifulSoup is None:
+        print(Fore.RED + "[!] BeautifulSoup is unavailable. Install: pip install beautifulsoup4" + Style.RESET_ALL)
+        return
+
     print(Fore.CYAN + f"\n[*] Scraping: {url}" + Style.RESET_ALL)
     
     try:
@@ -206,17 +458,23 @@ def scrape_url(url, **kwargs):
         print(Fore.RED + f"[!] Error fetching URL: {e}" + Style.RESET_ALL)
         return
     
-    soup = BeautifulSoup(response.content, 'html.parser')
+    try:
+        raw_html = response.content
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+    soup = BeautifulSoup(raw_html, 'html.parser')
     content = []
     
     # Extract title and meta information
     raw_title = soup.title.get_text(strip=True) if soup.title else ""
     title = raw_title or "(No Title Found)"
-    meta_desc = soup.find("meta", attrs={"name":"description"})
-    meta_keywords = soup.find("meta", attrs={"name":"keywords"})
-    
-    desc = meta_desc["content"].strip() if meta_desc and meta_desc.get("content") else "(No Meta Description)"
-    keywords = meta_keywords["content"].strip() if meta_keywords and meta_keywords.get("content") else "(No Meta Keywords)"
+    desc = (
+        _get_meta_content(soup, "name", "description")
+        or _get_meta_content(soup, "property", "og:description")
+        or "(No Meta Description)"
+    )
+    keywords = _get_meta_content(soup, "name", "keywords") or "(No Meta Keywords)"
     
     # Display page info
     print(Fore.MAGENTA + f"\n{'='*60}" + Style.RESET_ALL)
@@ -253,13 +511,21 @@ def scrape_url(url, **kwargs):
         for h_name, h_text in heading_items:
             content.append(f"{h_name}: {h_text}")
     
-    # Extract all HTTP links; limit only console preview
+    # Extract all resolved HTTP links (deduplicated preserving order); limit only console preview
     if links:
-        http_links = [
-            link.get('href')
-            for link in links
-            if link.get('href') and link.get('href').startswith(('http://', 'https://'))
-        ]
+        http_links = []
+        seen_links = set()
+        for link in links:
+            raw_href = link.get('href')
+            if not isinstance(raw_href, str):
+                continue
+            href = raw_href.strip()
+            if not href or href.startswith('#'):
+                continue
+            resolved = urljoin(url, href)
+            if is_valid_url(resolved) and resolved not in seen_links:
+                seen_links.add(resolved)
+                http_links.append(resolved)
         print(Fore.GREEN + f"\n--- Links (showing first 10 of {len(http_links)}) ---" + Style.RESET_ALL)
         for href in http_links[:10]:
             print(f"  → {href}")
@@ -267,7 +533,11 @@ def scrape_url(url, **kwargs):
     
     # Extract all image sources; limit only console preview
     if images:
-        img_entries = [(img.get('src'), img.get('alt', 'No alt text')) for img in images if img.get('src')]
+        img_entries = [
+            (img.get('src'), img.get('alt') or 'No alt text')
+            for img in images
+            if isinstance(img.get('src'), str) and img.get('src').strip()
+        ]
         print(Fore.GREEN + f"\n--- Images ({len(img_entries)} found) ---" + Style.RESET_ALL)
         for i, (src, alt) in enumerate(img_entries[:5], 1):
             print(f"{i}. {src[:80]}... (alt: {alt[:30]})")
@@ -293,26 +563,45 @@ def scrape_url(url, **kwargs):
     export_summary(url, title, desc, keywords, counts, kwargs.get('output'))
     
     # Download images
-    if kwargs.get('download_images', False) or (not kwargs.get('headless', False) and input("\nDownload all images? (y/n): ").strip().lower()=='y'):
+    should_download = kwargs.get('download_images', False)
+    if not should_download and not kwargs.get('headless', False):
+        ans = _safe_input("\nDownload all images? (y/n): ")
+        if ans is None:
+            return
+        should_download = ans.strip().lower() == 'y'
+    if should_download:
         download_images(images, url)
     
     # Filter content
     if 'filter' in kwargs and kwargs['filter']:
         print_filtered_matches(content, kwargs['filter'])
     elif not kwargs.get('headless', False):
-        keyword_search = input("\nEnter keyword to filter content (or press Enter to skip): ").strip()
+        ans = _safe_input("\nEnter keyword to filter content (or press Enter to skip): ")
+        if ans is None:
+            return
+        keyword_search = ans.strip()
         if keyword_search:
             print_filtered_matches(content, keyword_search)
     
     # Export content
     if content:
-        fmt = kwargs.get('format') or ("skip" if kwargs.get('headless', False) else input("\nSave content? (json/csv/txt/skip): ").strip().lower())
+        fmt = kwargs.get('format')
+        if not fmt:
+            if kwargs.get('headless', False):
+                fmt = "skip"
+            else:
+                ans = _safe_input("\nSave content? (json/csv/txt/skip): ")
+                if ans is None:
+                    return
+                fmt = ans.strip().lower()
         if fmt in ['json','csv','txt']:
             export_content(content, fmt, kwargs.get('output'))
 
 def search_term(term, headless: bool = False, output: Optional[str] = None):
     """Perform Google search"""
-    if not GOOGLESEARCH_AVAILABLE or search is None:
+    HISTORY.append({'type':'search', 'term':term, 'time':datetime.now().isoformat()})
+
+    if not _ensure_googlesearch():
         print(Fore.RED + "[!] Google search is unavailable." + Style.RESET_ALL)
         print(Fore.YELLOW + "[!] Install with: pip install googlesearch-python" + Style.RESET_ALL)
         print(Fore.YELLOW + "[!] If already installed, try: pip uninstall googlesearch-python && pip install googlesearch-python" + Style.RESET_ALL)
@@ -323,7 +612,7 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
     print(Fore.CYAN + f"{'='*60}\n" + Style.RESET_ALL)
     
     try:
-        results = list(search(term, num_results=20))
+        results = _run_google_search(term, num_results=20)
         if not results:
             print(Fore.YELLOW + "[i] No results found." + Style.RESET_ALL)
             return
@@ -335,18 +624,24 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
         if headless:
             should_save = bool(output)
         else:
-            should_save = input("\nSave results to file? (y/n): ").strip().lower() == 'y'
+            ans = _safe_input("\nSave results to file? (y/n): ")
+            if ans is None:
+                return
+            should_save = ans.strip().lower() == 'y'
 
         if should_save:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             base_name = output or "search_results"
             filename = f"{base_name}_{timestamp}.txt"
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(f"Google Search: {term}\n")
-                f.write(f"Timestamp: {timestamp}\n")
-                f.write(f"{'='*60}\n\n")
-                f.write("\n".join([f"{i}. {r}" for i, r in enumerate(results, 1)]))
-            print(Fore.BLUE + f"[+] Results saved to {filename}" + Style.RESET_ALL)
+            try:
+                with open(filename, "w", encoding="utf-8") as f:
+                    f.write(f"Google Search: {term}\n")
+                    f.write(f"Timestamp: {timestamp}\n")
+                    f.write(f"{'='*60}\n\n")
+                    f.write("\n".join([f"{i}. {r}" for i, r in enumerate(results, 1)]))
+                print(Fore.BLUE + f"[+] Results saved to {filename}" + Style.RESET_ALL)
+            except OSError as e:
+                print(Fore.RED + f"[!] Failed to save results to {filename}: {e}" + Style.RESET_ALL)
         
     except Exception as e:
         print(Fore.RED + f"[!] Error during search: {e}" + Style.RESET_ALL)
@@ -413,16 +708,25 @@ def main_menu():
         print(f"\n{Fore.YELLOW}[1]{Style.RESET_ALL} Scrape URL  {Fore.YELLOW}[2]{Style.RESET_ALL} Google Search  {Fore.YELLOW}[3]{Style.RESET_ALL} Show History")
         print(f"{Fore.YELLOW}[h]{Style.RESET_ALL} Help  {Fore.YELLOW}[c]{Style.RESET_ALL} Clear Screen  {Fore.YELLOW}[x]{Style.RESET_ALL} Exit")
         
-        choice = input(f"\n{Fore.CYAN}[?]{Style.RESET_ALL} ").strip().lower()
+        raw_choice = _safe_input(f"\n{Fore.CYAN}[?]{Style.RESET_ALL} ")
+        if raw_choice is None:
+            print(Fore.MAGENTA + "\n[x] Exiting WebMiner... Goodbye!" + Style.RESET_ALL)
+            break
+        choice = raw_choice.strip().lower()
         
         if choice == '1':
-            url = input(f"{Fore.GREEN}Enter URL to scrape: {Style.RESET_ALL}").strip()
+            raw_url = _safe_input(f"{Fore.GREEN}Enter URL to scrape: {Style.RESET_ALL}")
+            if raw_url is None:
+                continue
+            url = raw_url.strip()
             if url:
                 scrape_url(url)
         elif choice == '2':
-            term = input(f"{Fore.GREEN}Enter search term: {Style.RESET_ALL}").strip()
+            raw_term = _safe_input(f"{Fore.GREEN}Enter search term: {Style.RESET_ALL}")
+            if raw_term is None:
+                continue
+            term = raw_term.strip()
             if term:
-                HISTORY.append({'type':'search', 'term':term, 'time':datetime.now().isoformat()})
                 search_term(term)
         elif choice == '3':
             show_history()
@@ -437,7 +741,7 @@ def main_menu():
         else:
             print(Fore.RED + "[!] Invalid option. Type 'h' for help." + Style.RESET_ALL)
 
-if __name__ == '__main__':
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description='WebMiner v1.0 - Advanced Web Scraper and Search Tool',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -456,29 +760,49 @@ Examples:
     parser.add_argument('--filter', help='Keyword to filter content')
     parser.add_argument('--headless', action='store_true', help='Non-interactive mode')
     parser.add_argument('--log', help='Path for terminal log output')
-    args = parser.parse_args()
-    
-    if args.log:
-        orig_stdout, orig_stderr = sys.stdout, sys.stderr
-        log_file = open(args.log, 'w', encoding='utf-8')
-        sys.stdout = log_file
-        sys.stderr = log_file
+    args = parser.parse_args(argv)
 
-        def _close_log():
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    log_file = None
+    if args.log:
+        try:
+            log_file = open(args.log, 'w', encoding='utf-8')
+        except OSError as e:
+            print(Fore.RED + f"[!] Could not open log file '{args.log}': {e}" + Style.RESET_ALL, file=orig_stderr)
+            return 1
+        writer = _AnsiStrippingWriter(log_file)
+        sys.stdout = writer
+        sys.stderr = writer
+    elif _colorama_init is not None:
+        _colorama_init(autoreset=True)
+
+    try:
+        if args.url:
+            scrape_url(
+                args.url,
+                format=args.format,
+                download_images=args.download_images,
+                output=args.output,
+                filter=args.filter,
+                headless=args.headless,
+            )
+        elif args.search:
+            search_term(args.search, headless=args.headless, output=args.output)
+        else:
+            main_menu()
+    except KeyboardInterrupt:
+        print(Fore.MAGENTA + "\n[x] Interrupted. Exiting WebMiner..." + Style.RESET_ALL)
+        return 130
+    finally:
+        if log_file is not None:
             sys.stdout = orig_stdout
             sys.stderr = orig_stderr
-            if not log_file.closed:
+            try:
                 log_file.flush()
+            finally:
                 log_file.close()
+    return 0
 
-        atexit.register(_close_log)
-    
-    if args.url:
-        scrape_url(args.url, format=args.format, download_images=args.download_images, 
-                   output=args.output, filter=args.filter, headless=args.headless)
-        sys.exit()
-    elif args.search:
-        search_term(args.search, headless=args.headless, output=args.output)
-        sys.exit()
-    else:
-        main_menu()
+
+if __name__ == '__main__':
+    raise SystemExit(main())
