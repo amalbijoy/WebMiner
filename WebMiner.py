@@ -7,11 +7,12 @@ import sys
 import time
 import json
 import csv
+import atexit
 import argparse
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse
-from datetime import datetime
+from urllib.parse import urlparse, urljoin
+from datetime import datetime, timezone
 from typing import Optional, List, Dict
 
 # Initialize colorama FIRST before any colored output
@@ -135,7 +136,7 @@ def export_summary(url: str, title: str, description: str, keywords: str, counts
         "meta_description": description,
         "meta_keywords": keywords,
         "element_counts": counts,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "mined_by": "WebMiner v1.0"
     }
     name = output_name or "mined_content"
@@ -156,25 +157,33 @@ def download_images(images, base_url: str):
     os.makedirs(img_dir, exist_ok=True)
     
     successful = 0
-    for img in tqdm(images, desc="Downloading images"):
-        src = img.get('src')
-        if not src: 
+    seen_names = set()
+    for idx, img in enumerate(tqdm(images, desc="Downloading images"), 1):
+        src = (img.get('src') or '').strip()
+        if not src or src.lower().startswith('data:'):
             continue
         
-        # Handle relative URLs
-        if src.startswith('//'):
-            img_url = 'https:' + src
-        elif src.startswith(('http://', 'https://')):
-            img_url = src
-        else:
-            img_url = base_url.rstrip('/') + '/' + src.lstrip('/')
+        img_url = urljoin(base_url, src)
+        parsed_img = urlparse(img_url)
+        if parsed_img.scheme not in ('http', 'https'):
+            continue
         
         try:
-            img_data = requests.get(img_url, timeout=10).content
-            filename = os.path.basename(src.split('?')[0]) or f"image_{successful}.jpg"
+            resp = requests.get(img_url, timeout=10)
+            resp.raise_for_status()
+            raw_name = os.path.basename(parsed_img.path) or f"image_{idx}.jpg"
+            stem, ext = os.path.splitext(raw_name)
+            if not ext:
+                ext = ".jpg"
+            filename = f"{stem}{ext}"
+            counter = 1
+            while filename in seen_names or os.path.exists(os.path.join(img_dir, filename)):
+                filename = f"{stem}_{counter}{ext}"
+                counter += 1
+            seen_names.add(filename)
             filepath = os.path.join(img_dir, filename)
             with open(filepath, 'wb') as f:
-                f.write(img_data)
+                f.write(resp.content)
             successful += 1
         except Exception:
             continue
@@ -201,7 +210,8 @@ def scrape_url(url, **kwargs):
     content = []
     
     # Extract title and meta information
-    title = soup.title.string.strip() if soup.title else "(No Title Found)"
+    raw_title = soup.title.get_text(strip=True) if soup.title else ""
+    title = raw_title or "(No Title Found)"
     meta_desc = soup.find("meta", attrs={"name":"description"})
     meta_keywords = soup.find("meta", attrs={"name":"keywords"})
     
@@ -232,33 +242,37 @@ def scrape_url(url, **kwargs):
         if len(text_data) > 5:
             print(Fore.YELLOW + f"... and {len(text_data)-5} more paragraphs" + Style.RESET_ALL)
     
-    # Extract and display headings
+    # Extract all headings; limit only console preview
     if headings:
-        print(Fore.GREEN + f"\n--- Headings ({len(headings)} found) ---" + Style.RESET_ALL)
-        for i, h in enumerate(headings[:10], 1):
-            h_text = h.get_text(strip=True)
-            if h_text: 
-                print(f"{h.name.upper()}: {h_text}")
-                content.append(f"{h.name}: {h_text}")
+        heading_items = [(h.name, h.get_text(strip=True)) for h in headings if h.get_text(strip=True)]
+        print(Fore.GREEN + f"\n--- Headings ({len(heading_items)} found) ---" + Style.RESET_ALL)
+        for h_name, h_text in heading_items[:10]:
+            print(f"{h_name.upper()}: {h_text}")
+        if len(heading_items) > 10:
+            print(Fore.YELLOW + f"... and {len(heading_items)-10} more headings" + Style.RESET_ALL)
+        for h_name, h_text in heading_items:
+            content.append(f"{h_name}: {h_text}")
     
-    # Extract links
+    # Extract all HTTP links; limit only console preview
     if links:
-        print(Fore.GREEN + f"\n--- Links (showing first 10 of {len(links)}) ---" + Style.RESET_ALL)
-        for link in links[:10]:
-            href = link.get('href')
-            if href and href.startswith('http'):
-                print(f"  → {href}")
-                content.append(href)
+        http_links = [
+            link.get('href')
+            for link in links
+            if link.get('href') and link.get('href').startswith(('http://', 'https://'))
+        ]
+        print(Fore.GREEN + f"\n--- Links (showing first 10 of {len(http_links)}) ---" + Style.RESET_ALL)
+        for href in http_links[:10]:
+            print(f"  → {href}")
+        content.extend(http_links)
     
-    # Image sources
+    # Extract all image sources; limit only console preview
     if images:
-        print(Fore.GREEN + f"\n--- Images ({len(images)} found) ---" + Style.RESET_ALL)
-        for i, img in enumerate(images[:5], 1):
-            src = img.get('src')
-            alt = img.get('alt', 'No alt text')
-            if src: 
-                print(f"{i}. {src[:80]}... (alt: {alt[:30]})")
-                content.append(src)
+        img_entries = [(img.get('src'), img.get('alt', 'No alt text')) for img in images if img.get('src')]
+        print(Fore.GREEN + f"\n--- Images ({len(img_entries)} found) ---" + Style.RESET_ALL)
+        for i, (src, alt) in enumerate(img_entries[:5], 1):
+            print(f"{i}. {src[:80]}... (alt: {alt[:30]})")
+        for src, _ in img_entries:
+            content.append(src)
     
     # Summary statistics
     counts = {
@@ -296,7 +310,7 @@ def scrape_url(url, **kwargs):
         if fmt in ['json','csv','txt']:
             export_content(content, fmt, kwargs.get('output'))
 
-def search_term(term):
+def search_term(term, headless: bool = False, output: Optional[str] = None):
     """Perform Google search"""
     if not GOOGLESEARCH_AVAILABLE or search is None:
         print(Fore.RED + "[!] Google search is unavailable." + Style.RESET_ALL)
@@ -318,10 +332,15 @@ def search_term(term):
             print(f"{i:2}. {result}")
         
         print(Fore.CYAN + f"\n{'='*60}" + Style.RESET_ALL)
-        save = input("\nSave results to file? (y/n): ").strip().lower()
-        if save == 'y':
+        if headless:
+            should_save = bool(output)
+        else:
+            should_save = input("\nSave results to file? (y/n): ").strip().lower() == 'y'
+
+        if should_save:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"search_results_{timestamp}.txt"
+            base_name = output or "search_results"
+            filename = f"{base_name}_{timestamp}.txt"
             with open(filename, "w", encoding="utf-8") as f:
                 f.write(f"Google Search: {term}\n")
                 f.write(f"Timestamp: {timestamp}\n")
@@ -440,15 +459,26 @@ Examples:
     args = parser.parse_args()
     
     if args.log:
-        sys.stdout = open(args.log, 'w', encoding='utf-8')
-        sys.stderr = sys.stdout
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        log_file = open(args.log, 'w', encoding='utf-8')
+        sys.stdout = log_file
+        sys.stderr = log_file
+
+        def _close_log():
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            if not log_file.closed:
+                log_file.flush()
+                log_file.close()
+
+        atexit.register(_close_log)
     
     if args.url:
         scrape_url(args.url, format=args.format, download_images=args.download_images, 
                    output=args.output, filter=args.filter, headless=args.headless)
         sys.exit()
     elif args.search:
-        search_term(args.search)
+        search_term(args.search, headless=args.headless, output=args.output)
         sys.exit()
     else:
         main_menu()

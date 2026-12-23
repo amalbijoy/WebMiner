@@ -51,6 +51,7 @@ Search:
 
 ```bash
 python WebMiner.py --search "python tutorials"
+python WebMiner.py --search "python tutorials" --headless --output results
 ```
 
 ## Responsible use
@@ -66,11 +67,11 @@ This is a learning utility, not a guarantee that a particular website permits au
 - Image downloads use remote responses directly and should be treated cautiously, especially for untrusted targets.
 - Search behavior depends on the optional third-party search package and service availability.
 - There is no persistent database or distributed crawling system.
-- The image downloader's URL handling is intentionally simple and is not a full URL-resolution/crawling implementation.
+- The image downloader resolves relative paths against the page URL and numbers duplicate filenames.
 
 ## Testing
 
-The current automated test file covers the URL-validation helper:
+The tests cover URL validation, full exports, image naming and headless search using simulated HTTP responses.
 
 ```bash
 python -m unittest discover -s tests
