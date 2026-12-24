@@ -83,6 +83,8 @@ The tests cover URL validation, retry backoff and 4xx handling, link resolution/
 
 ```bash
 python -m unittest discover -s tests
+# or with pytest:
+pytest
 ```
 
 A GitHub Actions workflow also runs the test/syntax checks.
