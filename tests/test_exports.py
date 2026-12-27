@@ -201,10 +201,79 @@ class ExportTests(unittest.TestCase):
         self.assertIn("Failed to save summary", output_text)
         self.assertIn("Failed to save results", output_text)
 
+    @patch.object(miner, "_colorama_init", None)
+    def test_cli_reports_scrape_and_export_failures(self):
+        args = ["--url", "https://example.com/", "--headless"]
+        with redirect_stdout(io.StringIO()), patch.object(miner, "retry_request") as fetch:
+            for value in ("bad-url", ""):
+                with patch.object(miner, "main_menu") as menu:
+                    self.assertEqual(miner.main(["--url", value, "--headless"]), 1)
+                    menu.assert_not_called()
+            fetch.assert_not_called()
+            fetch.side_effect = miner.requests.ConnectionError("offline")
+            self.assertEqual(miner.main(args), 1)
+            fetch.side_effect = None
+            fetch.return_value = SimpleNamespace(content=b"<p>ok</p>")
+            self.assertEqual(miner.main(args + ["--output", "missing/report"]), 1)
+            with patch.object(miner, "export_content", return_value=None):
+                self.assertEqual(miner.main(args + ["--format", "csv"]), 1)
+            with patch.object(miner, "export_summary", return_value=None):
+                self.assertEqual(miner.main(args + ["--format", "txt"]), 1)
+            self.assertEqual(miner.main(args), 0)
+            fetch.return_value = SimpleNamespace(content=b'<img src="photo.jpg">')
+            with patch.object(miner, "download_images", return_value=None):
+                self.assertEqual(miner.main(args + ["--download-images"]), 1)
+            fetch.return_value = SimpleNamespace(content=b"<title>Empty page</title>")
+            self.assertEqual(miner.main(args + ["--format", "json", "--output", "empty"]), 0)
+            export = next(Path(".").glob("empty_[0-9]*.json"))
+            self.assertEqual(json.loads(export.read_text())["data"], [])
+
+    @patch.object(miner, "_colorama_init", None)
+    def test_cli_search_distinguishes_empty_results_from_failures(self):
+        args = ["--search", "sample", "--headless"]
+        with redirect_stdout(io.StringIO()), patch.object(miner, "_ensure_googlesearch") as available, \
+                patch.object(miner, "_run_google_search") as search:
+            available.return_value = False
+            self.assertEqual(miner.main(args), 1)
+            available.return_value = True
+            search.side_effect = OSError("offline")
+            self.assertEqual(miner.main(args), 1)
+            search.side_effect = None
+            search.return_value = []
+            self.assertEqual(miner.main(args), 0)
+            search.return_value = ["https://example.com/"]
+            self.assertEqual(miner.main(args + ["--output", "missing/search"]), 1)
+            self.assertEqual(miner.main(args + ["--output", "results"]), 0)
+
+    @patch.object(miner, "_colorama_init", None)
+    def test_redirect_sets_the_base_for_links_and_image_downloads(self):
+        final = "https://new.example.com/articles/latest/"
+        page = SimpleNamespace(
+            url=final,
+            content=b'<a href="docs.html">docs</a><a href="/about">home</a><img src="../cover.png">',
+        )
+        with patch.object(miner, "retry_request", return_value=page), \
+                patch.object(miner.requests, "get", return_value=_make_stream_response([b"pic"])) as get, \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            code = miner.main(["--url", "https://example.com/start", "--format", "json",
+                               "--output", "page", "--download-images", "--headless"])
+        self.assertEqual(code, 0)
+        rows = json.loads(next(Path(".").glob("page_[0-9]*.json")).read_text())["data"]
+        summary = json.loads(next(Path(".").glob("page_summary_*.json")).read_text())
+        self.assertEqual(summary["url"], final)
+        self.assertIn(final + "docs.html", rows)
+        self.assertIn("https://new.example.com/about", rows)
+        self.assertEqual(get.call_args.args[0], "https://new.example.com/articles/cover.png")
+        self.assertEqual(miner.HISTORY[-1]["url"], "https://example.com/start")
+
     def test_log_strips_ansi_and_restores_streams(self):
         log_path = Path("session.log")
         orig_out, orig_err = sys.stdout, sys.stderr
-        with patch.object(miner, "scrape_url", side_effect=lambda *a, **kw: print("\x1b[32mOK\x1b[0m")):
+        def successful_scrape(*args, **kwargs):
+            print("\x1b[32mOK\x1b[0m")
+            return True
+
+        with patch.object(miner, "scrape_url", side_effect=successful_scrape):
             rc = miner.main(["--url", "https://example.com/", "--headless", "--log", str(log_path)])
         self.assertEqual(rc, 0)
         self.assertIs(sys.stdout, orig_out)
