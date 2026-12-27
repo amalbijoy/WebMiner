@@ -37,7 +37,7 @@ Scrape and export:
 python WebMiner.py --url https://example.com --format json --headless
 ```
 
-Filter extracted content:
+Filter the console preview by keyword. The export still contains all extracted rows.
 
 ```bash
 python WebMiner.py --url https://example.com --format txt --filter python --headless
@@ -61,6 +61,12 @@ Write plain-text terminal logs (ANSI color codes stripped):
 ```bash
 python WebMiner.py --url https://example.com --headless --log run.log
 ```
+
+### Exit status and redirects
+
+For single commands, exit code `0` indicates success, including a search with no results. Code `1` indicates an invalid URL, an unavailable dependency, a failed request or export, or an image batch that saved no files despite finding image tags. Image batches with some successful downloads report the count and keep those files. An interrupted command can return `130`.
+
+After a redirect, links and image downloads use the final page URL. The summary records that URL, while history keeps the requested URL. Exported image sources retain their original HTML values.
 
 ## Responsible use
 

@@ -501,17 +501,17 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> 
     print(Fore.YELLOW + f"[!] Downloaded 0/{len(images)} images." + Style.RESET_ALL)
     return None
 
-def scrape_url(url, **kwargs):
-    """Main web scraping function"""
+def scrape_url(url, **kwargs) -> bool:
+    """Fetch a page and report whether scraping and requested exports succeeded."""
     HISTORY.append({'type':'scrape', 'url':url, 'time':datetime.now().isoformat()})
     
     if not is_valid_url(url):
         print(Fore.RED + "[!] Invalid URL format. Use format: https://example.com" + Style.RESET_ALL)
-        return
+        return False
 
     if BeautifulSoup is None:
         print(Fore.RED + "[!] BeautifulSoup is unavailable. Install: pip install beautifulsoup4" + Style.RESET_ALL)
-        return
+        return False
 
     print(Fore.CYAN + f"\n[*] Scraping: {url}" + Style.RESET_ALL)
     
@@ -519,10 +519,12 @@ def scrape_url(url, **kwargs):
         response = retry_request(url)
     except Exception as e:
         print(Fore.RED + f"[!] Error fetching URL: {e}" + Style.RESET_ALL)
-        return
+        return False
     
     try:
         raw_html = response.content
+        final_url = getattr(response, "url", None)
+        page_url = final_url if is_valid_url(final_url) else url
     finally:
         if hasattr(response, "close"):
             response.close()
@@ -585,7 +587,7 @@ def scrape_url(url, **kwargs):
             href = raw_href.strip()
             if not href or href.startswith('#'):
                 continue
-            resolved = urljoin(url, href)
+            resolved = urljoin(page_url, href)
             if is_valid_url(resolved) and resolved not in seen_links:
                 seen_links.add(resolved)
                 http_links.append(resolved)
@@ -623,17 +625,18 @@ def scrape_url(url, **kwargs):
     print(Fore.CYAN + f"{'='*60}\n" + Style.RESET_ALL)
     
     # Export summary
-    export_summary(url, title, desc, keywords, counts, kwargs.get('output'))
+    success = export_summary(page_url, title, desc, keywords, counts, kwargs.get('output')) is not None
     
     # Download images
     should_download = kwargs.get('download_images', False)
     if not should_download and not kwargs.get('headless', False):
         ans = _safe_input("\nDownload all images? (y/n): ")
         if ans is None:
-            return
+            return False
         should_download = ans.strip().lower() == 'y'
     if should_download:
-        download_images(images, url)
+        if download_images(images, page_url) is None and images:
+            success = False
     
     # Filter content
     if 'filter' in kwargs and kwargs['filter']:
@@ -641,13 +644,13 @@ def scrape_url(url, **kwargs):
     elif not kwargs.get('headless', False):
         ans = _safe_input("\nEnter keyword to filter content (or press Enter to skip): ")
         if ans is None:
-            return
+            return False
         keyword_search = ans.strip()
         if keyword_search:
             print_filtered_matches(content, keyword_search)
     
     # Export content
-    if content:
+    if content or kwargs.get('format'):
         fmt = kwargs.get('format')
         if not fmt:
             if kwargs.get('headless', False):
@@ -655,12 +658,14 @@ def scrape_url(url, **kwargs):
             else:
                 ans = _safe_input("\nSave content? (json/csv/txt/skip): ")
                 if ans is None:
-                    return
+                    return False
                 fmt = ans.strip().lower()
         if fmt in ['json','csv','txt']:
-            export_content(content, fmt, kwargs.get('output'))
+            if export_content(content, fmt, kwargs.get('output')) is None:
+                success = False
+    return success
 
-def search_term(term, headless: bool = False, output: Optional[str] = None):
+def search_term(term, headless: bool = False, output: Optional[str] = None) -> bool:
     """Perform Google search"""
     HISTORY.append({'type':'search', 'term':term, 'time':datetime.now().isoformat()})
 
@@ -668,7 +673,7 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
         print(Fore.RED + "[!] Google search is unavailable." + Style.RESET_ALL)
         print(Fore.YELLOW + "[!] Install with: pip install googlesearch-python" + Style.RESET_ALL)
         print(Fore.YELLOW + "[!] If already installed, try: pip uninstall googlesearch-python && pip install googlesearch-python" + Style.RESET_ALL)
-        return
+        return False
     
     print(Fore.CYAN + f"\n{'='*60}" + Style.RESET_ALL)
     print(Fore.CYAN + f"Google Search Results for: '{term}'" + Style.RESET_ALL)
@@ -678,7 +683,7 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
         results = _run_google_search(term, num_results=20)
         if not results:
             print(Fore.YELLOW + "[i] No results found." + Style.RESET_ALL)
-            return
+            return True
         
         for i, result in enumerate(results, start=1):
             print(f"{i:2}. {result}")
@@ -689,7 +694,7 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
         else:
             ans = _safe_input("\nSave results to file? (y/n): ")
             if ans is None:
-                return
+                return False
             should_save = ans.strip().lower() == 'y'
 
         if should_save:
@@ -707,9 +712,12 @@ def search_term(term, headless: bool = False, output: Optional[str] = None):
             except OSError as e:
                 failed_path = getattr(e, "filename", None) or filename
                 print(Fore.RED + f"[!] Failed to save results to {failed_path}: {e}" + Style.RESET_ALL)
+                return False
         
     except Exception as e:
         print(Fore.RED + f"[!] Error during search: {e}" + Style.RESET_ALL)
+        return False
+    return True
 
 def show_history():
     """Display command history"""
@@ -842,8 +850,8 @@ Examples:
         _colorama_init(autoreset=True)
 
     try:
-        if args.url:
-            scrape_url(
+        if args.url is not None:
+            success = scrape_url(
                 args.url,
                 format=args.format,
                 download_images=args.download_images,
@@ -851,10 +859,11 @@ Examples:
                 filter=args.filter,
                 headless=args.headless,
             )
-        elif args.search:
-            search_term(args.search, headless=args.headless, output=args.output)
-        else:
-            main_menu()
+            return 0 if success else 1
+        if args.search is not None:
+            success = search_term(args.search, headless=args.headless, output=args.output)
+            return 0 if success else 1
+        main_menu()
     except KeyboardInterrupt:
         print(Fore.MAGENTA + "\n[x] Interrupted. Exiting WebMiner..." + Style.RESET_ALL)
         return 130
