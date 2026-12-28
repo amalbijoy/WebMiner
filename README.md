@@ -66,7 +66,9 @@ python WebMiner.py --url https://example.com --headless --log run.log
 
 For single commands, exit code `0` indicates success, including a search with no results. Code `1` indicates an invalid URL, an unavailable dependency, a failed request or export, or an image batch that saved no files despite finding image tags. Image batches with some successful downloads report the count and keep those files. An interrupted command can return `130`.
 
-After a redirect, links and image downloads use the final page URL. The summary records that URL, while history keeps the requested URL. Exported image sources retain their original HTML values.
+Headless mode requires `--url` or a nonempty `--search` term. Without a command it exits with code `2` before opening the menu or a log.
+
+Links and image downloads use the first HTML `<base href>` resolved against the final page URL. Missing, malformed or non-HTTP(S) bases fall back to that page URL. Malformed references are skipped individually. The summary records the final page URL, history keeps the requested URL and exported image sources retain their original HTML values.
 
 ## Responsible use
 
@@ -81,7 +83,7 @@ This is a learning utility, not a guarantee that a particular website permits au
 - Image downloads enforce HTTP status checks, safe `Content-Type` filtering, filename sanitization, and a 10 MiB per-image cap, but still fetch remote responses directly and should be treated cautiously for untrusted targets.
 - Search behavior depends on the optional third-party search package and service availability.
 - There is no persistent database or distributed crawling system.
-- The image downloader resolves relative paths against the page URL, numbers duplicate filenames, and allocates unique timestamped directories on same-second collisions.
+- The image downloader resolves relative paths against the document base, numbers duplicate filenames, and allocates unique timestamped directories on same-second collisions.
 
 ## Testing
 
