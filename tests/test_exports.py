@@ -266,6 +266,55 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(get.call_args.args[0], "https://new.example.com/articles/cover.png")
         self.assertEqual(miner.HISTORY[-1]["url"], "https://example.com/start")
 
+    @patch.object(miner, "_colorama_init", None)
+    def test_malformed_reference_does_not_interrupt_export_or_download(self):
+        for idx, bad in enumerate(('<a href="https://[bad">invalid</a>', '<img src="//[bad">')):
+            with self.subTest(bad=bad):
+                html = bad + '<a href="ok">ok</a><img src="ok.png">'
+                page = SimpleNamespace(content=html.encode())
+                output = f"valid{idx}"
+                with patch.object(miner, "retry_request", return_value=page), \
+                        patch.object(miner.requests, "get", return_value=_make_stream_response([b"pic"])) as get, \
+                        redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    code = miner.main(["--url", "https://example.com/", "--format", "json",
+                                       "--headless", "--download-images", "--output", output])
+                self.assertEqual(code, 0)
+                rows = json.loads(next(Path(".").glob(f"{output}_[0-9]*.json")).read_text())["data"]
+                self.assertIn("https://example.com/ok", rows)
+                get.assert_called_once()
+                self.assertEqual(get.call_args.args[0], "https://example.com/ok.png")
+
+    def test_first_base_href_resolves_against_final_url_with_fallback(self):
+        final = "https://example.com/redirect/latest/"
+        for href, base in [
+            ("../assets/", "https://example.com/redirect/assets/"),
+            ("https://cdn.example.org/", "https://cdn.example.org/"),
+            ("http://[bad", final),
+            ("data:text/plain,bad", final),
+        ]:
+            with self.subTest(href=href):
+                html = (f'<base target="_blank"><base href="{href}"><base href="/ignored/">'
+                        '<a href="info">Info</a><img src="pic.png">')
+                page = SimpleNamespace(url=final, content=html.encode())
+                with patch.object(miner, "retry_request", return_value=page), \
+                        patch.object(miner, "export_summary") as summary, \
+                        patch.object(miner, "export_content") as export, \
+                        patch.object(miner, "download_images") as images, redirect_stdout(io.StringIO()):
+                    self.assertTrue(miner.scrape_url("https://old.example.org/", headless=True,
+                                                    download_images=True, format="json"))
+                self.assertEqual(summary.call_args.args[0], final)
+                self.assertIn(base + "info", export.call_args.args[0])
+                self.assertEqual(images.call_args.args[1], base)
+
+    @patch.object(miner, "_colorama_init", None)
+    def test_headless_requires_a_command_without_entering_the_menu(self):
+        with patch.object(miner, "main_menu") as menu, redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as error:
+            miner.main(["--headless", "--log", "unused.log"])
+        self.assertEqual(error.exception.code, 2)
+        menu.assert_not_called()
+        self.assertFalse(Path("unused.log").exists())
+
     def test_log_strips_ansi_and_restores_streams(self):
         log_path = Path("session.log")
         orig_out, orig_err = sys.stdout, sys.stderr

@@ -269,6 +269,17 @@ def is_valid_url(url) -> bool:
         return False
     return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
+def _resolve_http_url(base: str, reference: str) -> Optional[str]:
+    """Skip bad references without losing the rest of a page."""
+    if not isinstance(reference, str) or not reference.strip():
+        return None
+    try:
+        resolved = urljoin(base, reference.strip())
+    except ValueError:
+        return None
+    return resolved if is_valid_url(resolved) else None
+
+
 def retry_request(url, retries=3, delay=2):
     """Make HTTP request with retry logic and backoff for transient errors."""
     last_error: Optional[Exception] = None
@@ -398,13 +409,8 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> 
     successful = 0
     seen_names = set()
     for idx, img in enumerate(tqdm(images, desc="Downloading images"), 1):
-        raw_src = img.get('src')
-        src = raw_src.strip() if isinstance(raw_src, str) else ''
-        if not src or src.lower().startswith('data:'):
-            continue
-
-        img_url = urljoin(base_url, src)
-        if not is_valid_url(img_url):
+        img_url = _resolve_http_url(base_url, img.get('src'))
+        if img_url is None:
             continue
         parsed_img = urlparse(img_url)
 
@@ -529,6 +535,10 @@ def scrape_url(url, **kwargs) -> bool:
         if hasattr(response, "close"):
             response.close()
     soup = BeautifulSoup(raw_html, 'html.parser')
+    base_tag = soup.find('base', href=True)
+    base_url = page_url
+    if base_tag is not None:
+        base_url = _resolve_http_url(page_url, base_tag.get('href')) or page_url
     content = []
     
     # Extract title and meta information
@@ -587,8 +597,8 @@ def scrape_url(url, **kwargs) -> bool:
             href = raw_href.strip()
             if not href or href.startswith('#'):
                 continue
-            resolved = urljoin(page_url, href)
-            if is_valid_url(resolved) and resolved not in seen_links:
+            resolved = _resolve_http_url(base_url, href)
+            if resolved and resolved not in seen_links:
                 seen_links.add(resolved)
                 http_links.append(resolved)
         print(Fore.GREEN + f"\n--- Links (showing first 10 of {len(http_links)}) ---" + Style.RESET_ALL)
@@ -635,7 +645,7 @@ def scrape_url(url, **kwargs) -> bool:
             return False
         should_download = ans.strip().lower() == 'y'
     if should_download:
-        if download_images(images, page_url) is None and images:
+        if download_images(images, base_url) is None and images:
             success = False
     
     # Filter content
@@ -834,6 +844,8 @@ Examples:
     parser.add_argument('--headless', action='store_true', help='Non-interactive mode')
     parser.add_argument('--log', help='Path for terminal log output')
     args = parser.parse_args(argv)
+    if args.headless and args.url is None and not (args.search or "").strip():
+        parser.error("--headless requires --url or a nonempty --search term")
 
     orig_stdout, orig_stderr = sys.stdout, sys.stderr
     log_file = None
