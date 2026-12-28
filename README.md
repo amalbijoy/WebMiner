@@ -37,7 +37,7 @@ Scrape and export:
 python WebMiner.py --url https://example.com --format json --headless
 ```
 
-Filter the console preview by keyword. The export still contains all extracted rows.
+Filter the console preview by keyword. The export still contains all extracted rows. Paragraphs and headings preserve word spacing across inline formatting and treat line breaks as spaces.
 
 ```bash
 python WebMiner.py --url https://example.com --format txt --filter python --headless
@@ -66,7 +66,7 @@ python WebMiner.py --url https://example.com --headless --log run.log
 
 For single commands, exit code `0` indicates success, including a search with no results. Code `1` indicates an invalid URL, an unavailable dependency, a failed request or export, or an image batch that saved no files despite finding image tags. Image batches with some successful downloads report the count and keep those files. An interrupted command can return `130`.
 
-Headless mode requires `--url` or a nonempty `--search` term. Without a command it exits with code `2` before opening the menu or a log.
+Choose either `--url` or `--search` per run. Supplying both exits with code `2` before any requests or file writes. Headless mode requires `--url` or a nonempty `--search` term. Without a command it exits with code `2` before opening the menu or a log.
 
 WebMiner passes an explicit HTTP charset to the HTML parser. Without one, the parser uses the page metadata and encoding detection. If a content, summary or search export fails while writing or closing, WebMiner removes the incomplete file and preserves previous exports.
 

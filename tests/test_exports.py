@@ -315,6 +315,39 @@ class ExportTests(unittest.TestCase):
         menu.assert_not_called()
         self.assertFalse(Path("unused.log").exists())
 
+    def test_inline_spacing_survives_export_and_keyword_matching(self):
+        page = SimpleNamespace(content=b"""
+            <title>Travel   tips</title>
+            <h1>The <i>best</i> offers</h1>
+            <p>Visit <strong>New</strong> York.</p>
+            <p>Our web<em>site</em>, <b>today</b>!<br>More&nbsp;tips.</p>
+            <p> <span> </span> </p>
+        """)
+        with patch.object(miner, "retry_request", return_value=page), \
+                patch.object(miner, "export_content") as content, \
+                patch.object(miner, "export_summary") as summary, redirect_stdout(io.StringIO()) as preview:
+            self.assertTrue(miner.scrape_url(
+                "https://example.test/", headless=True, format="json", filter="New York",
+            ))
+        self.assertEqual(summary.call_args.args[1], "Travel tips")
+        self.assertEqual(content.call_args.args[0], [
+            "Visit New York.", "Our website, today! More tips.", "h1: The best offers",
+        ])
+        self.assertIn("1 matches for 'New York'", preview.getvalue())
+
+    def test_cli_rejects_conflicting_commands_before_any_side_effects(self):
+        for args in (["--url", "https://example.test/", "--search", "sample"],
+                     ["--headless", "--search", "sample", "--url", "https://example.test/"]):
+            with patch.object(miner, "scrape_url") as scrape, patch.object(miner, "search_term") as search, \
+                    redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                miner.main([*args, "--log", "unused.log"])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("--url", stderr.getvalue())
+            self.assertIn("--search", stderr.getvalue())
+            scrape.assert_not_called()
+            search.assert_not_called()
+            self.assertFalse(Path("unused.log").exists())
+
     def test_declared_http_charset_is_used_for_title_and_content(self):
         for charset, codec, label in [
             ('CHARSET="windows-1251"', "cp1251", "Привет, мир!"),
