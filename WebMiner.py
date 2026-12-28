@@ -517,6 +517,12 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> 
     print(Fore.YELLOW + f"[!] Downloaded 0/{len(images)} images." + Style.RESET_ALL)
     return None
 
+def _page_text(tag) -> str:
+    # Join before collapsing whitespace. Stripping each text node loses word
+    # boundaries, while inserting spaces at every tag breaks words like web<em>site</em>.
+    return " ".join(tag.get_text().split())
+
+
 def scrape_url(url, **kwargs) -> bool:
     """Fetch a page and report whether scraping and requested exports succeeded."""
     HISTORY.append({'type':'scrape', 'url':url, 'time':datetime.now().isoformat()})
@@ -560,7 +566,9 @@ def scrape_url(url, **kwargs) -> bool:
     content = []
     
     # Extract title and meta information
-    raw_title = soup.title.get_text(strip=True) if soup.title else ""
+    for line_break in soup.find_all("br"):
+        line_break.replace_with(" ")
+    raw_title = _page_text(soup.title) if soup.title else ""
     title = raw_title or "(No Title Found)"
     desc = (
         _get_meta_content(soup, "name", "description")
@@ -582,7 +590,7 @@ def scrape_url(url, **kwargs) -> bool:
     images = soup.find_all('img')
     
     # Extract text from paragraphs
-    text_data = [p.get_text(strip=True) for p in paragraphs if p.get_text(strip=True)]
+    text_data = [text for p in paragraphs if (text := _page_text(p))]
     content.extend(text_data)
     
     # Display text content (limited)
@@ -595,7 +603,7 @@ def scrape_url(url, **kwargs) -> bool:
     
     # Extract all headings; limit only console preview
     if headings:
-        heading_items = [(h.name, h.get_text(strip=True)) for h in headings if h.get_text(strip=True)]
+        heading_items = [(h.name, text) for h in headings if (text := _page_text(h))]
         print(Fore.GREEN + f"\n--- Headings ({len(heading_items)} found) ---" + Style.RESET_ALL)
         for h_name, h_text in heading_items[:10]:
             print(f"{h_name.upper()}: {h_text}")
@@ -852,8 +860,9 @@ Examples:
   python WebMiner.py --url https://site.com --download-images
         """
     )
-    parser.add_argument('--url', help='Scrape specified URL')
-    parser.add_argument('--search', help='Google Search for a term')
+    command = parser.add_mutually_exclusive_group()
+    command.add_argument('--url', help='Scrape specified URL')
+    command.add_argument('--search', help='Google Search for a term')
     parser.add_argument('--format', choices=['json','csv','txt'], help='Export format')
     parser.add_argument('--download-images', action='store_true', help='Download all images from page')
     parser.add_argument('--output', help='Output file name base (without extension)')
