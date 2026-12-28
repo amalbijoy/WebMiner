@@ -11,6 +11,8 @@ import inspect
 import itertools
 import argparse
 import requests
+from contextlib import contextmanager, suppress
+from email.message import Message
 from urllib.parse import urlparse, urljoin, unquote
 from datetime import datetime, timezone
 from typing import Optional, List, Dict
@@ -187,6 +189,7 @@ def _run_google_search(term: str, num_results: int = 20) -> list:
     return list(itertools.islice(results, num_results))
 
 
+@contextmanager
 def _open_unique_file(
     base_name: str,
     timestamp: str,
@@ -195,7 +198,7 @@ def _open_unique_file(
     encoding: str = "utf-8",
     newline: Optional[str] = None,
 ):
-    """Atomically open a unique timestamped file, appending _1, _2, ... on collision."""
+    """Reserve a unique export name and remove our file if writing or closing fails."""
     clean_ext = ext.lstrip(".")
     suffix = 0
     while True:
@@ -206,9 +209,20 @@ def _open_unique_file(
         )
         try:
             file_obj = open(candidate, "x", encoding=encoding, newline=newline)
-            return candidate, file_obj
+            break
         except FileExistsError:
             suffix += 1
+    identity = None
+    try:
+        with file_obj as stream:
+            identity = os.fstat(stream.fileno())
+            yield candidate, stream
+    except BaseException:
+        # The path might have been replaced while the file was open.
+        with suppress(FileNotFoundError):
+            if identity is not None and os.path.samestat(identity, os.lstat(candidate)):
+                os.unlink(candidate)
+        raise
 
 
 def _make_unique_dir(base_name: str, timestamp: str) -> str:
@@ -345,14 +359,12 @@ def export_content(content: List[str], export_format: str, output_name: Optional
     try:
         if export_format == 'json':
             filename = f"{name}_{timestamp}.json"
-            filename, file_obj = _open_unique_file(name, timestamp, "json")
-            with file_obj as f:
+            with _open_unique_file(name, timestamp, "json") as (filename, f):
                 json.dump({"data": content, "timestamp": timestamp, "count": len(content)}, f, indent=2)
             print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
         elif export_format == 'csv':
             filename = f"{name}_{timestamp}.csv"
-            filename, file_obj = _open_unique_file(name, timestamp, "csv", newline='')
-            with file_obj as f:
+            with _open_unique_file(name, timestamp, "csv", newline='') as (filename, f):
                 writer = csv.writer(f)
                 writer.writerow(["Index", "Content", "Length"])
                 for idx, row in enumerate(content, 1):
@@ -360,8 +372,7 @@ def export_content(content: List[str], export_format: str, output_name: Optional
             print(Fore.BLUE + f"[+] Content saved to {filename}" + Style.RESET_ALL)
         elif export_format == 'txt':
             filename = f"{name}_{timestamp}.txt"
-            filename, file_obj = _open_unique_file(name, timestamp, "txt")
-            with file_obj as f:
+            with _open_unique_file(name, timestamp, "txt") as (filename, f):
                 f.write(f"WebMiner Export - {timestamp}\n")
                 f.write(f"{'='*60}\n\n")
                 f.write("\n\n".join([f"[{i}] {item}" for i, item in enumerate(content, 1)]))
@@ -387,8 +398,7 @@ def export_summary(url: str, title: str, description: str, keywords: str, counts
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"{name}_summary_{timestamp}.json"
     try:
-        filename, file_obj = _open_unique_file(f"{name}_summary", timestamp, "json")
-        with file_obj as f:
+        with _open_unique_file(f"{name}_summary", timestamp, "json") as (filename, f):
             json.dump(summary, f, indent=2)
         print(Fore.BLUE + f"[+] Summary saved to {filename}" + Style.RESET_ALL)
         return filename
@@ -529,12 +539,20 @@ def scrape_url(url, **kwargs) -> bool:
     
     try:
         raw_html = response.content
+        content_type = _get_header_ci(getattr(response, "headers", None), "Content-Type")
         final_url = getattr(response, "url", None)
         page_url = final_url if is_valid_url(final_url) else url
     finally:
         if hasattr(response, "close"):
             response.close()
-    soup = BeautifulSoup(raw_html, 'html.parser')
+    # Only use a charset explicitly supplied by the server. Requests may
+    # supply a default encoding even when the page declares its own charset.
+    charset = None
+    if content_type and isinstance(raw_html, bytes):
+        header = Message()
+        header["Content-Type"] = content_type
+        charset = header.get_content_charset()
+    soup = BeautifulSoup(raw_html, 'html.parser', from_encoding=charset)
     base_tag = soup.find('base', href=True)
     base_url = page_url
     if base_tag is not None:
@@ -712,8 +730,7 @@ def search_term(term, headless: bool = False, output: Optional[str] = None) -> b
             base_name = output or "search_results"
             filename = f"{base_name}_{timestamp}.txt"
             try:
-                filename, file_obj = _open_unique_file(base_name, timestamp, "txt")
-                with file_obj as f:
+                with _open_unique_file(base_name, timestamp, "txt") as (filename, f):
                     f.write(f"Google Search: {term}\n")
                     f.write(f"Timestamp: {timestamp}\n")
                     f.write(f"{'='*60}\n\n")
