@@ -315,6 +315,54 @@ class ExportTests(unittest.TestCase):
         menu.assert_not_called()
         self.assertFalse(Path("unused.log").exists())
 
+    def test_declared_http_charset_is_used_for_title_and_content(self):
+        for charset, codec, label in [
+            ('CHARSET="windows-1251"', "cp1251", "Привет, мир!"),
+            ("charset=iso-8859-1", "iso-8859-1", "Café"),
+            ("charset=unknown-charset", "utf-8", "東京"),
+        ]:
+            with self.subTest(charset=charset):
+                page = SimpleNamespace(
+                    content=f"<title>{label}</title><p>{label}</p>".encode(codec),
+                    headers={"content-type": f"text/html; {charset}"},
+                )
+                with patch.object(miner, "retry_request", return_value=page), \
+                        patch.object(miner, "export_content") as content, \
+                        patch.object(miner, "export_summary") as summary, redirect_stdout(io.StringIO()):
+                    self.assertTrue(miner.scrape_url("https://example.org", headless=True, format="json"))
+                self.assertEqual(summary.call_args.args[1], label)
+                self.assertIn(label, content.call_args.args[0])
+
+    def test_partial_writes_are_removed_without_touching_prior_exports(self):
+        def fail(data, stream, **kwargs):
+            stream.write('{"partial":')
+            raise OSError("disk full")
+
+        with patch.object(miner, "datetime", _FrozenDatetime), redirect_stdout(io.StringIO()):
+            saved = Path(miner.export_content(["saved"], "json", "page"))
+            original = saved.read_bytes()
+            with patch.object(miner.json, "dump", side_effect=fail):
+                self.assertIsNone(miner.export_content(["new"], "json", "page"))
+                self.assertIsNone(miner.export_summary("https://example.org", "t", "", "", {}, "page"))
+            self.assertEqual(list(Path(".").iterdir()), [saved])
+            self.assertEqual(saved.read_bytes(), original)
+
+    def test_close_failure_removes_incomplete_export(self):
+        class FailingClose:
+            def __init__(self, *args, **kwargs):
+                self.stream = open(*args, **kwargs)
+
+            def __enter__(self):
+                return self.stream
+
+            def __exit__(self, *args):
+                self.stream.close()
+                raise OSError("flush failed")
+
+        with patch.object(miner, "open", FailingClose, create=True), redirect_stdout(io.StringIO()):
+            self.assertIsNone(miner.export_content(["sample"], "txt", "attempt"))
+        self.assertEqual(list(Path(".").iterdir()), [])
+
     def test_log_strips_ansi_and_restores_streams(self):
         log_path = Path("session.log")
         orig_out, orig_err = sys.stdout, sys.stderr
