@@ -13,7 +13,7 @@ import argparse
 import requests
 from contextlib import contextmanager, suppress
 from email.message import Message
-from urllib.parse import urlparse, urljoin, unquote
+from urllib.parse import urlparse, urljoin, unquote, urldefrag
 from datetime import datetime, timezone
 from typing import Optional, List, Dict
 
@@ -289,6 +289,11 @@ def _resolve_http_url(base: str, reference: str) -> Optional[str]:
         return None
     try:
         resolved = urljoin(base, reference.strip())
+        # Browsers escape literal spaces in document references. Keep invalid
+        # hosts invalid and leave existing escapes such as %20 untouched.
+        if " " in urlparse(resolved).netloc:
+            return None
+        resolved = resolved.replace(" ", "%20")
     except ValueError:
         return None
     return resolved if is_valid_url(resolved) else None
@@ -616,15 +621,19 @@ def scrape_url(url, **kwargs) -> bool:
     if links:
         http_links = []
         seen_links = set()
+        document_url = urldefrag(page_url).url
         for link in links:
             raw_href = link.get('href')
             if not isinstance(raw_href, str):
                 continue
             href = raw_href.strip()
-            if not href or href.startswith('#'):
-                continue
             resolved = _resolve_http_url(base_url, href)
-            if resolved and resolved not in seen_links:
+            if not resolved:
+                continue
+            # A base href can send even a fragment to a different document.
+            if href.startswith('#') and urldefrag(resolved).url == document_url:
+                continue
+            if resolved not in seen_links:
                 seen_links.add(resolved)
                 http_links.append(resolved)
         print(Fore.GREEN + f"\n--- Links (showing first 10 of {len(http_links)}) ---" + Style.RESET_ALL)
@@ -701,7 +710,8 @@ def scrape_url(url, **kwargs) -> bool:
                 success = False
     return success
 
-def search_term(term, headless: bool = False, output: Optional[str] = None) -> bool:
+def search_term(term, headless: bool = False, output: Optional[str] = None,
+                export_format: Optional[str] = None) -> bool:
     """Perform Google search"""
     HISTORY.append({'type':'search', 'term':term, 'time':datetime.now().isoformat()})
 
@@ -719,14 +729,17 @@ def search_term(term, headless: bool = False, output: Optional[str] = None) -> b
         results = _run_google_search(term, num_results=20)
         if not results:
             print(Fore.YELLOW + "[i] No results found." + Style.RESET_ALL)
-            return True
+            if not export_format:
+                return True
         
         for i, result in enumerate(results, start=1):
             print(f"{i:2}. {result}")
         
         print(Fore.CYAN + f"\n{'='*60}" + Style.RESET_ALL)
-        if headless:
-            should_save = bool(output)
+        if export_format in ("json", "csv"):
+            return export_content(results, export_format, output or "search_results") is not None
+        if headless or export_format:
+            should_save = bool(output or export_format)
         else:
             ans = _safe_input("\nSave results to file? (y/n): ")
             if ans is None:
@@ -899,7 +912,8 @@ Examples:
             )
             return 0 if success else 1
         if args.search is not None:
-            success = search_term(args.search, headless=args.headless, output=args.output)
+            success = search_term(args.search, headless=args.headless, output=args.output,
+                                  export_format=args.format)
             return 0 if success else 1
         main_menu()
     except KeyboardInterrupt:
