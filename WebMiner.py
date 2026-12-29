@@ -13,7 +13,7 @@ import argparse
 import requests
 from contextlib import contextmanager, suppress
 from email.message import Message
-from urllib.parse import urlparse, urljoin, unquote, urldefrag
+from urllib.parse import urlparse, urljoin, urlsplit, unquote, urldefrag
 from datetime import datetime, timezone
 from typing import Optional, List, Dict
 
@@ -288,7 +288,16 @@ def _resolve_http_url(base: str, reference: str) -> Optional[str]:
     if not isinstance(reference, str) or not reference.strip():
         return None
     try:
-        resolved = urljoin(base, reference.strip())
+        reference = reference.strip()
+        parts = urlsplit(reference)
+        if not parts.scheme and not parts.netloc and parts.path and not reference.startswith("/"):
+            # urljoin removes empty segments only for relative paths. Merge
+            # explicitly when they matter. Prefix /. so even a base path
+            # beginning with // stays a path, never a replacement host.
+            parent = urlsplit(base).path.rpartition("/")[0]
+            if "//" in parent + "/" + parts.path:
+                reference = "/." + parent + "/" + reference
+        resolved = urljoin(base, reference)
         # Browsers escape literal spaces in document references. Keep invalid
         # hosts invalid and leave existing escapes such as %20 untouched.
         if " " in urlparse(resolved).netloc:
@@ -432,6 +441,7 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> 
         resp = None
         file_obj = None
         created_path = None
+        identity = None
         filename = None
         try:
             resp = requests.get(img_url, headers=DEFAULT_HEADERS, timeout=10, stream=True)
@@ -480,6 +490,7 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> 
                         try:
                             file_obj = open(filepath, 'xb')
                             created_path = filepath
+                            identity = os.fstat(file_obj.fileno())
                             filename = candidate_name
                             break
                         except FileExistsError:
@@ -494,20 +505,17 @@ def download_images(images, base_url: str, max_bytes: int = MAX_IMAGE_BYTES) -> 
                 seen_names.add(filename)
                 successful += 1
         except (requests.RequestException, OSError, ValueError) as e:
-            if file_obj is not None:
-                file_obj.close()
-                file_obj = None
-            if created_path and os.path.exists(created_path):
-                try:
-                    os.remove(created_path)
-                except OSError:
-                    pass
             if isinstance(e, ValueError):
                 print(Fore.YELLOW + f"[!] Skipped image {img_url}: {e}" + Style.RESET_ALL)
-            continue
         finally:
+            # A successful close clears file_obj. Otherwise remove only our
+            # unfinished file, even when Ctrl+C interrupts the response.
             if file_obj is not None:
-                file_obj.close()
+                with suppress(OSError):
+                    file_obj.close()
+                with suppress(OSError):
+                    if identity is not None and os.path.samestat(identity, os.lstat(created_path)):
+                        os.unlink(created_path)
             if resp is not None and hasattr(resp, "close"):
                 resp.close()
 
