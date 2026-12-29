@@ -77,6 +77,65 @@ class ExportTests(unittest.TestCase):
         files = {p.name: p.read_bytes() for p in Path(".").glob("images_*/*")}
         self.assertEqual(files, {"a.jpg": b"one", "a_1.jpg": b"two"})
 
+    def test_interrupted_image_is_removed_without_losing_completed_downloads(self):
+        def interrupted():
+            yield b"partial"
+            raise KeyboardInterrupt
+
+        first = _make_stream_response([b"complete"])
+        second = _make_stream_response(interrupted())
+        images = [{"src": "photo.png"}, {"src": "other/photo.png"}]
+        with patch.object(miner.requests, "get", side_effect=[first, second]), \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            miner.download_images(images, "https://example.org/")
+        self.assertEqual({f.name: f.read_bytes() for f in Path(".").glob("images_*/*")},
+                         {"photo.png": b"complete"})
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    @unittest.skipIf(os.name == "nt", "Windows locks open files against renaming")
+    def test_interrupted_image_cleanup_preserves_a_replacement(self):
+        def interrupted():
+            yield b"partial"
+            path = next(Path(".").glob("images_*/*"))
+            path.rename(path.with_suffix(".moved"))
+            path.write_bytes(b"replacement")
+            raise KeyboardInterrupt
+
+        response = _make_stream_response(interrupted())
+        with patch.object(miner.requests, "get", return_value=response), \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            miner.download_images([{"src": "a.png"}], "https://example.org/")
+        self.assertEqual(next(Path(".").glob("images_*/a.png")).read_bytes(), b"replacement")
+
+    def test_repeated_path_separators_survive_resolution_and_deduplication(self):
+        page = SimpleNamespace(url="https://example.org/start", content=b"""
+            <base href="articles//news/">
+            <a href="docs//index.html">First</a>
+            <a href="docs/index.html">Second</a>
+            <a href="./docs//index.html">Duplicate</a>
+            <a href="../archive///?q=//page#id">Archive</a>
+            <img src="images//one.png">
+        """)
+        image = _make_stream_response([b"image"])
+        with patch.object(miner, "retry_request", return_value=page), \
+                patch.object(miner.requests, "get", return_value=image) as get, \
+                redirect_stdout(io.StringIO()):
+            self.assertTrue(miner.scrape_url(page.url, headless=True, format="json",
+                                             output="paths", download_images=True))
+        data = json.loads(next(Path(".").glob("paths_[0-9]*.json")).read_text())["data"]
+        self.assertEqual(data, [
+            "https://example.org/articles//news/docs//index.html",
+            "https://example.org/articles//news/docs/index.html",
+            "https://example.org/articles//archive///?q=//page#id",
+            "images//one.png",
+        ])
+        self.assertEqual(get.call_args.args[0], "https://example.org/articles//news/images//one.png")
+        self.assertEqual(miner._resolve_http_url("https://example.org//base/", "a//b"),
+                         "https://example.org//base/a//b")
+        self.assertEqual(miner._resolve_http_url(page.url, "//cdn.example.org/a//b"),
+                         "https://cdn.example.org/a//b")
+
     def test_download_images_sanitization_content_type_and_size_cap(self):
         images = [
             {"src": "javascript:alert(1)"},

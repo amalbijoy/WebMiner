@@ -62,6 +62,8 @@ Write plain-text terminal logs (ANSI color codes stripped):
 python WebMiner.py --url https://example.com --headless --log run.log
 ```
 
+Link resolution preserves repeated path separators, including those in the HTML base URL. Interrupting an image transfer removes the incomplete file and keeps previous downloads.
+
 Search accepts `--format json`, `--format csv` and `--format txt`. An explicit format saves results even for an empty search result set. JSON and CSV use the same layout as page exports. With only `--output`, headless search retains its text format.
 
 ### Exit status and redirects
