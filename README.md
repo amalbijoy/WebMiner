@@ -53,7 +53,7 @@ Search:
 
 ```bash
 python WebMiner.py --search "python tutorials"
-python WebMiner.py --search "python tutorials" --headless --output results
+python WebMiner.py --search "python tutorials" --headless --format json --output results
 ```
 
 Write plain-text terminal logs (ANSI color codes stripped):
@@ -61,6 +61,8 @@ Write plain-text terminal logs (ANSI color codes stripped):
 ```bash
 python WebMiner.py --url https://example.com --headless --log run.log
 ```
+
+Search accepts `--format json`, `--format csv` and `--format txt`. An explicit format saves results even for an empty search result set. JSON and CSV use the same layout as page exports. With only `--output`, headless search retains its text format.
 
 ### Exit status and redirects
 
@@ -70,7 +72,7 @@ Choose either `--url` or `--search` per run. Supplying both exits with code `2` 
 
 WebMiner passes an explicit HTTP charset to the HTML parser. Without one, the parser uses the page metadata and encoding detection. If a content, summary or search export fails while writing or closing, WebMiner removes the incomplete file and preserves previous exports.
 
-Links and image downloads use the first HTML `<base href>` resolved against the final page URL. Missing, malformed or non-HTTP(S) bases fall back to that page URL. Malformed references are skipped individually. The summary records the final page URL, history keeps the requested URL and exported image sources retain their original HTML values.
+Literal spaces in link and image paths are encoded once. Fragment links that resolve to another document are included. Links and image downloads use the first HTML `<base href>` resolved against the final page URL. Missing, malformed or non-HTTP(S) bases fall back to that page URL. Malformed references are skipped individually. The summary records the final page URL, history keeps the requested URL and exported image sources retain their original HTML values.
 
 ## Responsible use
 

@@ -284,6 +284,64 @@ class ExportTests(unittest.TestCase):
                 get.assert_called_once()
                 self.assertEqual(get.call_args.args[0], "https://example.com/ok.png")
 
+    def test_spaces_in_document_references_are_escaped_once(self):
+        page = SimpleNamespace(url="https://example.org/final/", content=b"""
+            <base href="../site files/">
+            <a href="June report.html">June</a>
+            <a href="June%20report.html">Duplicate</a>
+            <a href="July%20report.html?q=a b#more details">July</a>
+            <a href="//bad host/path">Bad host</a>
+            <img src="my photo.png">
+        """)
+        response = _make_stream_response([b"image"], headers={"Content-Type": "image/png"})
+        with patch.object(miner, "retry_request", return_value=page), \
+                patch.object(miner.requests, "get", return_value=response) as get, \
+                patch.object(miner, "export_content") as export, redirect_stdout(io.StringIO()):
+            self.assertTrue(miner.scrape_url("https://old.example.org", headless=True,
+                                             download_images=True, format="json"))
+        base = "https://example.org/site%20files/"
+        self.assertEqual(export.call_args.args[0], [
+            base + "June%20report.html", base + "July%20report.html?q=a%20b#more%20details",
+            "my photo.png",
+        ])
+        self.assertEqual(get.call_args.args[0], base + "my%20photo.png")
+        self.assertEqual(next(Path(".").glob("images_*/*")).read_bytes(), b"image")
+
+    def test_fragment_links_respect_the_base_document_after_redirects(self):
+        final = "https://example.org/home#previous"
+        for base, expected in [
+            ("/articles/", ["https://example.org/articles/#terms"]),
+            ("/home", []), ("#other", []),
+        ]:
+            with self.subTest(base=base):
+                html = f'<base href="{base}"><a href="#terms">Terms</a>'
+                page = SimpleNamespace(url=final, content=html.encode())
+                with patch.object(miner, "retry_request", return_value=page), \
+                        patch.object(miner, "export_content") as export, redirect_stdout(io.StringIO()):
+                    self.assertTrue(miner.scrape_url("https://old.example.org", format="json", headless=True))
+                self.assertEqual(export.call_args.args[0], expected)
+
+    @patch.object(miner, "_colorama_init", None)
+    def test_search_cli_honors_formats_without_prompting(self):
+        results = ["https://example.org/a,b", "https://example.org/b"]
+        with patch.object(miner, "_ensure_googlesearch", return_value=True), \
+                patch.object(miner, "_run_google_search", return_value=results) as provider, \
+                patch("builtins.input") as prompt, redirect_stdout(io.StringIO()):
+            args = ["--search", "sample", "--headless", "--format"]
+            self.assertEqual(miner.main(args + ["json", "--output", "custom"]), 0)
+            self.assertEqual(miner.main(args + ["csv"]), 0)
+            self.assertEqual(miner.main(["--search", "sample", "--format", "txt"]), 0)
+            self.assertEqual(miner.main(args + ["json", "--output", "missing/out"]), 1)
+            provider.return_value = []
+            self.assertEqual(miner.main(args + ["json", "--output", "empty"]), 0)
+            prompt.assert_not_called()
+        self.assertEqual(json.loads(next(Path(".").glob("custom_*.json")).read_text())["data"], results)
+        self.assertEqual(json.loads(next(Path(".").glob("empty_*.json")).read_text())["data"], [])
+        with next(Path(".").glob("search_results_*.csv")).open(newline="", encoding="utf-8") as f:
+            self.assertEqual([row[1] for row in list(csv.reader(f))[1:]], results)
+        self.assertIn("Google Search: sample", next(Path(".").glob("search_results_*.txt")).read_text())
+        self.assertFalse(list(Path(".").glob("custom_*.txt")))
+
     def test_first_base_href_resolves_against_final_url_with_fallback(self):
         final = "https://example.com/redirect/latest/"
         for href, base in [
