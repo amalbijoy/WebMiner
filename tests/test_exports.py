@@ -136,6 +136,22 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(miner._resolve_http_url(page.url, "//cdn.example.org/a//b"),
                          "https://cdn.example.org/a//b")
 
+    def test_parent_segments_cannot_consume_the_root_or_a_second_slash(self):
+        base = "https://example.org/folder/view?lang=fr"
+        for reference, expected in [
+            ("../..//root", "//root"),
+            ("../..///root", "///root"),
+            ("/..//root", "//root"),
+            ("../..//root?q=1#title", "//root?q=1#title"),
+            ("../../root", "/root"),
+            ("../..", "/"),
+            ("dir//.", "/folder/dir//"),
+            ("dir//../tail", "/folder/dir/tail"),
+        ]:
+            with self.subTest(reference=reference):
+                self.assertEqual(miner._resolve_http_url(base, reference),
+                                 "https://example.org" + expected)
+
     def test_download_images_sanitization_content_type_and_size_cap(self):
         images = [
             {"src": "javascript:alert(1)"},

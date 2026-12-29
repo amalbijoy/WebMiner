@@ -283,21 +283,36 @@ def is_valid_url(url) -> bool:
         return False
     return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
+def _join_http_reference(base: str, reference: str) -> str:
+    parts = urlsplit(reference)
+    if parts.scheme or reference.startswith("//") or not parts.path:
+        return urljoin(base, reference)
+
+    # Merge path segments without losing repeated slashes. The root is
+    # implicit so extra ".." components cannot remove its leading slash.
+    origin = urlsplit(base)
+    path = parts.path
+    if not path.startswith("/"):
+        path = origin.path.rpartition("/")[0] + "/" + path
+    segments = []
+    for segment in path[1:].split("/"):
+        if segment == "..":
+            if segments:
+                segments.pop()
+        elif segment != ".":
+            segments.append(segment)
+    if path.endswith(("/.", "/..")):
+        segments.append("")
+    return parts._replace(scheme=origin.scheme, netloc=origin.netloc,
+                          path="/" + "/".join(segments)).geturl()
+
+
 def _resolve_http_url(base: str, reference: str) -> Optional[str]:
     """Skip bad references without losing the rest of a page."""
     if not isinstance(reference, str) or not reference.strip():
         return None
     try:
-        reference = reference.strip()
-        parts = urlsplit(reference)
-        if not parts.scheme and not parts.netloc and parts.path and not reference.startswith("/"):
-            # urljoin removes empty segments only for relative paths. Merge
-            # explicitly when they matter. Prefix /. so even a base path
-            # beginning with // stays a path, never a replacement host.
-            parent = urlsplit(base).path.rpartition("/")[0]
-            if "//" in parent + "/" + parts.path:
-                reference = "/." + parent + "/" + reference
-        resolved = urljoin(base, reference)
+        resolved = _join_http_reference(base, reference.strip())
         # Browsers escape literal spaces in document references. Keep invalid
         # hosts invalid and leave existing escapes such as %20 untouched.
         if " " in urlparse(resolved).netloc:
